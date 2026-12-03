@@ -1,9 +1,52 @@
 # Changelog
 
-All notable changes to this project will be documented in this file.
+All notable changes to this project are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.2.0] - Unreleased
+
+A rewrite. Nothing is backward compatible with 0.1.x.
+
+### Changed (breaking)
+- **Read-only by default.** Writes and DDL need `MYSQL_ALLOW_WRITE=true`; `MYSQL_READONLY` is
+  gone.
+- **New tools.** `execute_query` and `connect_database` are replaced by `mysql_query` (only
+  reading statements, run in a read-only transaction) and `mysql_execute` (only registered when
+  writing is allowed, autocommit). Each call takes one statement on its own connection;
+  semicolon-separated batches and `USE` are gone, so use `schema.table` names.
+- **Structured results.** `mysql_query` returns structured output (`columns`, `rows`,
+  `row_count`, `truncated`) with the same data as compact JSON text, streamed and capped by
+  `MYSQL_MAX_ROWS` and 256 KB. `mysql_execute` returns `rows_affected` and `last_insert_id`.
+  Errors are tool errors with the MySQL error number and message.
+- **Value representation.** Values are converted per column type: `DECIMAL` and integers beyond
+  2^53 as strings, `DATETIME` and `TIMESTAMP` as ISO 8601, `TIME` and zero dates as MySQL writes
+  them, `JSON` as JSON, binary strings as `0x` hex.
+- **Environment variables.** `MYSQL_HOST` and `MYSQL_USER` are now required (no `localhost` and
+  `root` defaults). Added `MYSQL_PORT`, `MYSQL_SSL_MODE`, `MYSQL_SSL_CA`,
+  `MYSQL_QUERY_TIMEOUT` and `MYSQL_MAX_ROWS`. `.env` files are no longer read, and invalid
+  values stop the server at startup.
+- **MCP SDK 2.** Requires `mcp>=2.3` and `mysql-connector-python>=26.10`.
+
+### Added
+- Every call is bounded by `MYSQL_QUERY_TIMEOUT`; a statement still running then is stopped on
+  the server with `KILL QUERY`.
+- A multi-stage Docker image that runs as a non-root user.
+
+### Fixed
+- The server starts on a clean install; 0.1.x imported `mcp.server.fastmcp`, which `mcp` 2
+  removed.
+- Writes are refused unless enabled, including through comments, stored functions, `WITH ...
+  DELETE`, `SELECT ... INTO OUTFILE`, executable comments and multi-statements.
+- Session state (the selected database, variables, locks) no longer leaks between calls.
+- `DECIMAL`, `TIME`, binary, `BIT`, `SET` and big unsigned values no longer break or lose
+  precision in serialization, and `DATETIME` keeps its fractional seconds.
+- Error messages are one line without stack traces.
+
+### Removed
+- Smithery configuration (`smithery.yaml`), `requirements.txt`, `.env.example` and the
+  `python-dotenv` dependency.
 
 ## [0.1.2] - 2025-03-17
 
@@ -23,6 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Python 3.11+ support
 - MySQL Connector integration
 
+[0.2.0]: https://github.com/burakdirin/mysqldb-mcp-server/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/burakdirin/mysqldb-mcp-server/releases/tag/v0.1.2
 [0.1.1]: https://github.com/burakdirin/mysqldb-mcp-server/releases/tag/v0.1.1
 [0.1.0]: https://github.com/burakdirin/mysqldb-mcp-server/releases/tag/v0.1.0
