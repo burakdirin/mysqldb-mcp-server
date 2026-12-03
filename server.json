@@ -1,0 +1,77 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.burakdirin/mysqldb-mcp-server",
+  "title": "MySQL",
+  "description": "Query MySQL databases from AI assistants, read-only by default with opt-in writes.",
+  "repository": {
+    "url": "https://github.com/burakdirin/mysqldb-mcp-server",
+    "source": "github"
+  },
+  "version": "0.2.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "mysqldb-mcp-server",
+      "version": "0.2.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "MYSQL_HOST",
+          "description": "MySQL host name or IP address.",
+          "isRequired": true
+        },
+        {
+          "name": "MYSQL_PORT",
+          "description": "TCP port of the MySQL server.",
+          "format": "number",
+          "default": "3306"
+        },
+        {
+          "name": "MYSQL_USER",
+          "description": "User name; use a dedicated user with SELECT and SHOW VIEW grants only.",
+          "isRequired": true
+        },
+        {
+          "name": "MYSQL_PASSWORD",
+          "description": "Password of the MySQL user.",
+          "isSecret": true
+        },
+        {
+          "name": "MYSQL_DATABASE",
+          "description": "Default schema for unqualified table names."
+        },
+        {
+          "name": "MYSQL_SSL_MODE",
+          "description": "TLS mode, as in the mysql client: DISABLED, PREFERRED, REQUIRED, VERIFY_CA or VERIFY_IDENTITY. Defaults to VERIFY_CA when MYSQL_SSL_CA is set.",
+          "default": "PREFERRED",
+          "choices": ["DISABLED", "PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY"]
+        },
+        {
+          "name": "MYSQL_SSL_CA",
+          "description": "CA certificate file that VERIFY_CA and VERIFY_IDENTITY trust in addition to the system's CAs.",
+          "format": "filepath"
+        },
+        {
+          "name": "MYSQL_ALLOW_WRITE",
+          "description": "Offer the mysql_execute tool, which can change data and schema.",
+          "format": "boolean",
+          "default": "false"
+        },
+        {
+          "name": "MYSQL_QUERY_TIMEOUT",
+          "description": "Seconds a call may take before its statement is stopped.",
+          "format": "number",
+          "default": "30"
+        },
+        {
+          "name": "MYSQL_MAX_ROWS",
+          "description": "Most rows mysql_query returns.",
+          "format": "number",
+          "default": "1000"
+        }
+      ]
+    }
+  ]
+}
