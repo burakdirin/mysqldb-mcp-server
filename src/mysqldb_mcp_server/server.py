@@ -1,233 +1,113 @@
+"""MCP server exposing MySQL through a read-only query tool and an opt-in write tool."""
+
 import json
 import os
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
-from enum import Enum
-from typing import Any, AsyncIterator, Dict, List, Optional, Union
+import sys
+from importlib.metadata import version
+from typing import Annotated
 
-import mysql.connector
-from dotenv import load_dotenv
-from mcp.server.fastmcp import Context, FastMCP
-from mysql.connector import Error as MySQLError
-from mysql.connector.cursor import MySQLCursor
+from mcp.server import MCPServer
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import BaseModel, Field
 
+from .config import Config, ConfigError
+from .database import Database, ExecuteResult, QueryResult
 
-class MySQLServerError(Exception):
-    """Base exception for MySQL server errors"""
-    pass
+INSTRUCTIONS = (
+    "Tables can be large, so look at the schema first, then prefer aggregations, filters on "
+    "indexed columns and LIMIT over fetching raw rows. When writing is enabled, read changes "
+    "back with mysql_query to confirm them."
+)
 
+Sql = Annotated[
+    str,
+    Field(min_length=1, description="A single MySQL SQL statement."),
+]
 
-class ConnectionError(MySQLServerError):
-    """Raised when there's an issue with the database connection"""
-    pass
+QUERY_DESCRIPTION = """Run one read-only SQL statement on MySQL and return the resulting rows.
 
+Use this for everything that reads data or metadata. The statement must start with SELECT, \
+WITH, TABLE, VALUES, SHOW, DESCRIBE or EXPLAIN, and runs in a read-only transaction, so it \
+cannot change data or schema. Executable comments (/*! ... */) and SELECT ... INTO OUTFILE or \
+DUMPFILE are refused.
 
-class QueryError(MySQLServerError):
-    """Raised when there's an issue executing a query"""
-    pass
+Send exactly one statement per call. Prefer `schema.table` names; unqualified names refer to \
+the server's configured default schema, if any. Every call is independent: user variables, \
+temporary tables and locks do not carry over to the next call.
 
+To discover the schema, run SHOW DATABASES, then SHOW TABLES FROM <schema>, then \
+DESCRIBE <schema>.<table>. information_schema.TABLES and information_schema.COLUMNS have more \
+detail, including comments.
 
-class QueryType(Enum):
-    """Enum for different types of SQL queries"""
-    SELECT = "SELECT"
-    INSERT = "INSERT"
-    UPDATE = "UPDATE"
-    DELETE = "DELETE"
-    CREATE = "CREATE"
-    DROP = "DROP"
-    ALTER = "ALTER"
-    TRUNCATE = "TRUNCATE"
-    USE = "USE"
-    SHOW = "SHOW"
-    DESCRIBE = "DESCRIBE"
+Results are capped by row count and size. When more rows match than were returned, \
+`truncated` is true; add filters, aggregations or a LIMIT instead of expecting the rest. \
+Statements that run too long are stopped. Values are JSON: DECIMAL and integers beyond 2^53 \
+come back as strings, DATE as "2024-02-29", DATETIME and TIMESTAMP as "2024-02-29T13:14:15" \
+(with fractional seconds if the column has them), TIME as MySQL writes it (for example \
+"-01:30:00" or "100:00:00"), JSON columns as JSON, BIT as integers, ENUM and SET as their text \
+("a,b"), and binary strings (BINARY, VARBINARY, BLOB, GEOMETRY, VECTOR) as "0x"-prefixed hex; \
+select ST_AsText(column) or VECTOR_TO_STRING(column) for a readable form."""
 
-    @classmethod
-    def is_write_operation(cls, query_type: str) -> bool:
-        """Check if the query type is a write operation"""
-        write_operations = {
-            cls.INSERT, cls.UPDATE, cls.DELETE,
-            cls.CREATE, cls.DROP, cls.ALTER, cls.TRUNCATE
-        }
-        try:
-            return cls(query_type.upper()) in write_operations
-        except ValueError:
-            return False
+EXECUTE_DESCRIPTION = """Run one SQL statement that changes data or schema on MySQL.
 
+Use this only for INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, TRUNCATE, CALL and similar \
+statements, and only when the user asked for the change. Use mysql_query for reading, \
+including to verify the outcome. Changes are committed when the call returns; DELETE, DROP \
+and TRUNCATE cannot be undone.
 
-@dataclass
-class MySQLContext:
-    """Context for MySQL connection"""
-    host: str
-    user: str
-    password: str
-    database: Optional[str]
-    readonly: bool
-    connection: Optional[mysql.connector.MySQLConnection] = None
-
-    def ensure_connected(self) -> None:
-        """Ensure database connection is available, connecting lazily if needed"""
-        if not self.connection or not self.connection.is_connected():
-            config = {
-                "host": self.host,
-                "user": self.user,
-                "password": self.password,
-            }
-            if self.database:
-                config["database"] = self.database
-
-            try:
-                self.connection = mysql.connector.connect(**config)
-            except MySQLError as e:
-                raise ConnectionError(
-                    f"Failed to connect to database: {str(e)}")
+Send exactly one statement per call and use `schema.table` names. Every call runs in its own \
+session with autocommit, so USE, SET, transactions, locks and temporary tables have no effect \
+on later calls. Rows the statement returns are discarded. Statements that run too long are \
+stopped."""
 
 
-class QueryExecutor:
-    """Handles MySQL query execution and result processing"""
-
-    def __init__(self, context: MySQLContext):
-        self.context = context
-
-    def _format_datetime(self, value: Any) -> Any:
-        """Format datetime values to string"""
-        return value.strftime('%Y-%m-%d %H:%M:%S') if hasattr(value, 'strftime') else value
-
-    def _process_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
-        """Process a single row of results"""
-        return {key: self._format_datetime(value) for key, value in row.items()}
-
-    def _process_results(self, cursor: MySQLCursor) -> Union[List[Dict[str, Any]], Dict[str, int]]:
-        """Process query results"""
-        if cursor.with_rows:
-            results = cursor.fetchall()
-            return [self._process_row(row) for row in results]
-        return {"affected_rows": cursor.rowcount}
-
-    def execute_single_query(self, query: str) -> Dict[str, Any]:
-        """Execute a single query and return results"""
-        self.context.ensure_connected()
-        cursor = None
-
-        try:
-            cursor = self.context.connection.cursor(dictionary=True)
-            query_type = QueryType(query.strip().upper().split()[0])
-
-            # Handle readonly mode
-            if self.context.readonly and QueryType.is_write_operation(query_type.value):
-                raise QueryError(
-                    "Server is in read-only mode. Write operations are not allowed.")
-
-            # Handle USE statements
-            if query_type == QueryType.USE:
-                db_name = query.strip().split()[-1].strip('`').strip()
-                self.context.database = db_name
-                cursor.execute(query)
-                return {"message": f"Switched to database: {db_name}"}
-
-            # Execute query
-            cursor.execute(query)
-            results = self._process_results(cursor)
-
-            if not self.context.readonly:
-                self.context.connection.commit()
-
-            return results
-
-        except MySQLError as e:
-            raise QueryError(f"Error executing query: {str(e)}")
-        finally:
-            if cursor:
-                cursor.close()
-
-    def execute_multiple_queries(self, query: str) -> List[Dict[str, Any]]:
-        """Execute multiple queries and return results"""
-        queries = [q.strip() for q in query.split(';') if q.strip()]
-        results = []
-
-        for single_query in queries:
-            try:
-                result = self.execute_single_query(single_query)
-                results.append(result)
-            except QueryError as e:
-                results.append({"error": str(e)})
-
-        return results
-
-
-def get_env_vars() -> tuple[str, str, str, Optional[str], bool]:
-    """Get MySQL connection settings from environment variables
-
-    Returns:
-        Tuple of (host, user, password, database, readonly)
-    """
-    load_dotenv()
-
-    host = os.getenv("MYSQL_HOST", "localhost")
-    user = os.getenv("MYSQL_USER", "root")
-    password = os.getenv("MYSQL_PASSWORD", "")
-    database = os.getenv("MYSQL_DATABASE")  # Optional
-    readonly = os.getenv("MYSQL_READONLY", "0") in ("1", "true", "True")
-
-    return host, user, password, database, readonly
-
-
-@asynccontextmanager
-async def mysql_lifespan(server: FastMCP) -> AsyncIterator[MySQLContext]:
-    """MySQL connection lifecycle manager"""
-    # Get connection settings from environment variables
-    host, user, password, database, readonly = get_env_vars()
-
-    # Initialize context without connecting
-    ctx = MySQLContext(
-        host=host,
-        user=user,
-        password=password,
-        database=database,
-        readonly=readonly,
-        connection=None  # Don't connect immediately
+def build_server(config: Config) -> MCPServer:
+    database = Database(config)
+    mcp = MCPServer(
+        "mysql",
+        title="MySQL",
+        instructions=INSTRUCTIONS,
+        version=version("mysqldb-mcp-server"),
+        # The tool list never changes, so there is nothing to subscribe to.
+        subscriptions=False,
     )
 
+    @mcp.tool(
+        title="Query MySQL (read-only)",
+        description=QUERY_DESCRIPTION,
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
+    )
+    async def mysql_query(sql: Sql) -> Annotated[CallToolResult, QueryResult]:
+        return _structured(await database.query(sql))
+
+    if config.allow_write:
+
+        @mcp.tool(
+            title="Execute MySQL write statement",
+            description=EXECUTE_DESCRIPTION,
+            annotations=ToolAnnotations(
+                read_only_hint=False,
+                destructive_hint=True,
+                idempotent_hint=False,
+                open_world_hint=False,
+            ),
+        )
+        async def mysql_execute(sql: Sql) -> Annotated[CallToolResult, ExecuteResult]:
+            return _structured(await database.execute(sql))
+
+    return mcp
+
+
+def _structured(result: BaseModel) -> CallToolResult:
+    """Return the result as structured content plus the same data as compact JSON text."""
+    data = result.model_dump(mode="json")
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    return CallToolResult(content=[TextContent(type="text", text=text)], structured_content=data)
+
+
+def main() -> None:
     try:
-        yield ctx
-    finally:
-        if ctx.connection and ctx.connection.is_connected():
-            ctx.connection.close()
-
-
-# Create MCP server instance
-mcp = FastMCP("MySQL Explorer", lifespan=mysql_lifespan)
-
-
-def _get_executor(ctx: Context) -> QueryExecutor:
-    """Helper function to get QueryExecutor from context"""
-    mysql_ctx = ctx.request_context.lifespan_context
-    return QueryExecutor(mysql_ctx)
-
-
-@mcp.tool()
-def connect_database(database: str, ctx: Context) -> str:
-    """Connect to a specific MySQL database"""
-    try:
-        executor = _get_executor(ctx)
-        result = executor.execute_single_query(f"USE `{database}`")
-        return json.dumps(result, indent=2)
-    except (ConnectionError, QueryError) as e:
-        return str(e)
-
-
-@mcp.tool()
-def execute_query(query: str, ctx: Context) -> str:
-    """Execute MySQL queries"""
-    try:
-        executor = _get_executor(ctx)
-        results = executor.execute_multiple_queries(query)
-
-        if len(results) == 1:
-            return json.dumps(results[0], indent=2)
-        return json.dumps(results, indent=2)
-    except (ConnectionError, QueryError) as e:
-        return str(e)
-
-
-if __name__ == "__main__":
-    mcp.run()
+        config = Config.from_env(os.environ)
+    except ConfigError as exc:
+        sys.exit(f"mysqldb-mcp-server: {exc}")
+    build_server(config).run()

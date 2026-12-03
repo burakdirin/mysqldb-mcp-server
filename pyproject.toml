@@ -1,31 +1,77 @@
 [project]
 name = "mysqldb-mcp-server"
-version = "0.1.2"
-description = "An MCP server implementation for MySQL database integration"
+version = "0.2.0"
+description = "MCP server that lets AI assistants query MySQL, read-only by default"
 readme = "README.md"
-requires-python = ">=3.11"
 license = "MIT"
-dependencies = [ 
-    "mcp>=1.4.1",
-    "mysql-connector-python>=9.2.0",
-    "python-dotenv>=1.0.1",
+license-files = ["LICENSE"]
+authors = [{ name = "Burak Dirin", email = "burakdirin@gmail.com" }]
+requires-python = ">=3.11"
+keywords = ["mcp", "mysql", "model-context-protocol", "sql"]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Topic :: Database",
+]
+dependencies = [
+    "anyio>=4.5",
+    "mcp>=2.3,<3",
+    "mysql-connector-python>=26.10",
+    "pydantic>=2.11",
 ]
 
 [project.urls]
 Homepage = "https://github.com/burakdirin/mysqldb-mcp-server"
 Repository = "https://github.com/burakdirin/mysqldb-mcp-server"
-"Bug Tracker" = "https://github.com/burakdirin/mysqldb-mcp-server/issues"
-
-[[project.authors]]
-name = "Burak Dirin"
-email = "burakdirin@gmail.com"
-
-[build-system]
-requires = [ "hatchling",]
-build-backend = "hatchling.build"
+Issues = "https://github.com/burakdirin/mysqldb-mcp-server/issues"
 
 [project.scripts]
 mysqldb-mcp-server = "mysqldb_mcp_server:main"
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/mysqldb_mcp_server"]
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pyright",
+    "pytest",
+    "ruff",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "N", "UP", "B", "A", "C4", "SIM", "RET", "PIE", "PT", "PTH",
+    "ASYNC", "S", "BLE", "T20", "ERA", "PL", "RUF",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests assert on literal values, use throwaway passwords and build SQL from test constants.
+"tests/**" = ["S101", "S105", "S106", "S608", "PLR2004"]
+
+[tool.pyright]
+include = ["src", "tests"]
+typeCheckingMode = "standard"
+# The strict-mode checks that concern this code; strict's "unknown type" checks would only
+# report the connector's partially typed results.
+reportDeprecated = "error"
+reportMissingParameterType = "error"
+reportMissingTypeArgument = "error"
+reportUnnecessaryCast = "error"
+reportUnnecessaryComparison = "error"
+reportUnnecessaryContains = "error"
+reportUnnecessaryIsInstance = "error"
+reportUnnecessaryTypeIgnoreComment = "error"
+reportUnusedClass = "error"
+reportUnusedFunction = "error"
+reportUnusedImport = "error"
+reportUnusedVariable = "error"
+reportPrivateUsage = "error"
+pythonVersion = "3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

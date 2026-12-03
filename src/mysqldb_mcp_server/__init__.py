@@ -1,15 +1,3 @@
-"""
-MySQL MCP Server
+from .server import build_server, main
 
-A server for interacting with MySQL databases through MCP.
-"""
-
-from .server import mcp
-
-
-def main() -> None:
-    """Run the MySQL MCP server"""
-    mcp.run()
-
-
-__all__ = ['mcp', 'main']
+__all__ = ["build_server", "main"]
