@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        # Both current LTS releases.
+        mysql-version: ["8.4", "9.7"]
+    services:
+      mysql:
+        image: mysql:${{ matrix.mysql-version }}
+        env:
+          MYSQL_ROOT_PASSWORD: ci
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_USER: root
+      MYSQL_PASSWORD: ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          python-version: ${{ matrix.python-version }}
+      - run: uv sync --locked
+      - name: Check that server.json has the version of pyproject.toml
+        run: jq -e --arg v "$(uv version --short)" '.version == $v and all(.packages[]; .version == $v)' server.json
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run pyright
+      - run: uv run pytest
+      - name: Smoke-test a clean install of the wheel over stdio
+        if: matrix.python-version == '3.14' && matrix.mysql-version == '8.4'
+        run: |
+          uv build
+          export MYSQL_MCP_COMMAND="uvx --no-cache --from ./dist/mysqldb_mcp_server-$(uv version --short)-py3-none-any.whl mysqldb-mcp-server"
+          uv run pytest -k stdio
+      - name: Build the Docker image
+        if: matrix.python-version == '3.14' && matrix.mysql-version == '8.4'
+        run: docker build -t mysqldb-mcp-server .
+      - name: Smoke-test the Docker image over stdio
+        if: matrix.python-version == '3.14' && matrix.mysql-version == '8.4'
+        env:
+          MYSQL_MCP_COMMAND: >-
+            docker run -i --rm --network host
+            -e MYSQL_HOST -e MYSQL_PORT -e MYSQL_USER -e MYSQL_PASSWORD
+            mysqldb-mcp-server
+        run: uv run pytest -k stdio
