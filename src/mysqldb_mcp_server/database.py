@@ -196,7 +196,7 @@ def _error(config: Config, exc: Exception, *, connected: bool) -> ToolError:
         message = f"MySQL error {exc.errno}: {first_line(exc.msg or str(exc))}"
         if exc.errno == errorcode.ER_ACCESS_DENIED_ERROR and config.ssl_mode == "DISABLED":
             message += (
-                " With MYSQL_SSL_MODE=DISABLED, an account using caching_sha2_password, "
+                ". With MYSQL_SSL_MODE=DISABLED, an account using caching_sha2_password, "
                 "MySQL's default, can only log in after a TLS login cached its password."
             )
         return ToolError(message)
