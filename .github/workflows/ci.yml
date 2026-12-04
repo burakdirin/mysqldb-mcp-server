@@ -41,6 +41,26 @@ jobs:
           version: "0.13.12"
           python-version: ${{ matrix.python-version }}
       - run: uv sync --locked
+      # MySQL's own certificates fail verification on Python 3.13+, so the TLS tests need a
+      # certificate for 127.0.0.1 from a CA of their own. Partial revokes are off by default.
+      - name: Give MySQL a test certificate and enable partial revokes
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          mkdir certs && cd certs
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=mysqldb-mcp-server test CA" \
+            -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+            -keyout ca-key.pem -out ca.pem
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" -keyout server-key.pem -out server.csr
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nauthorityKeyIdentifier=keyid\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > ext.cnf
+          openssl x509 -req -in server.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial -days 1 \
+            -extfile ext.cnf -out server-cert.pem
+          for file in ca.pem server-cert.pem server-key.pem; do
+            docker exec -i "$MYSQL_CONTAINER" sh -c "cat > /var/lib/mysql/test-$file && chown mysql:mysql /var/lib/mysql/test-$file" < "$file"
+          done
+          docker exec "$MYSQL_CONTAINER" mysql -h127.0.0.1 -uroot -p"$MYSQL_PASSWORD" -e \
+            "SET GLOBAL ssl_ca = 'test-ca.pem', ssl_cert = 'test-server-cert.pem', ssl_key = 'test-server-key.pem'; ALTER INSTANCE RELOAD TLS; SET GLOBAL partial_revokes = ON"
+          echo "MYSQL_TEST_SSL_CA=$PWD/ca.pem" >> "$GITHUB_ENV"
       - name: Check that server.json has the version of pyproject.toml
         run: jq -e --arg v "$(uv version --short)" '.version == $v and all(.packages[]; .version == $v)' server.json
       - run: uv run ruff check .
