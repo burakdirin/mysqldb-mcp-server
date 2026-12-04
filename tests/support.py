@@ -1,0 +1,82 @@
+"""Shared helpers for the end-to-end tests.
+
+Connection details come from the MYSQL_* environment variables (host 127.0.0.1 and user root
+unless set), so CI can point them at a service container. That account must be fully
+privileged, as root is: the tests create a schema, a routine and users.
+"""
+
+import os
+import secrets
+import time
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from typing import Any
+
+from mcp import Client
+from mcp.types import CallToolResult
+from mysql.connector.connection import MySQLConnection
+
+from mysqldb_mcp_server import build_server
+from mysqldb_mcp_server.config import Config
+
+ADMIN = Config.from_env({"MYSQL_HOST": "127.0.0.1", "MYSQL_USER": "root", **os.environ})
+SCHEMA = f"mcp_test_{secrets.token_hex(4)}"
+BIG_ROWS = 100_000
+USERS = ["reader", "admin"]
+
+
+def admin_connection() -> MySQLConnection:
+    return MySQLConnection(
+        host=ADMIN.host, port=ADMIN.port, user=ADMIN.user, password=ADMIN.password
+    )
+
+
+def admin_rows(sql: str, params: tuple[Any, ...] = ()) -> list[Any]:
+    connection = admin_connection()
+    try:
+        cursor = connection.cursor()
+        cursor.execute(sql, params)
+        return cursor.fetchall() if cursor.description else []
+    finally:
+        connection.close()
+
+
+@asynccontextmanager
+async def connect(config: Config = ADMIN, **overrides: Any) -> AsyncGenerator[Client, None]:
+    async with Client(build_server(replace(config, **overrides)), raise_exceptions=True) as client:
+        yield client
+
+
+async def query(client: Client, sql: str) -> CallToolResult:
+    return await client.call_tool("mysql_query", {"sql": sql})
+
+
+def data(result: CallToolResult) -> dict[str, Any]:
+    assert not result.is_error, result.content
+    assert result.structured_content is not None
+    return result.structured_content
+
+
+def error_text(result: CallToolResult) -> str:
+    assert result.is_error
+    return "".join(block.text for block in result.content if block.type == "text")
+
+
+def item_count() -> int:
+    return admin_rows(f"SELECT COUNT(*) FROM {SCHEMA}.items")[0][0]
+
+
+def running_statements(user: str) -> int:
+    """Statements of this account still running on the server, after a moment to wind down."""
+    sql = (
+        "SELECT COUNT(*) FROM performance_schema.processlist"
+        " WHERE user = %s AND command = 'Query' AND id <> CONNECTION_ID()"
+    )
+    count = admin_rows(sql, (user,))[0][0]
+    for _ in range(20):
+        if count == 0:
+            break
+        time.sleep(0.1)
+        count = admin_rows(sql, (user,))[0][0]
+    return count

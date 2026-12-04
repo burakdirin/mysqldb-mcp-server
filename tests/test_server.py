@@ -1,90 +1,33 @@
-"""End-to-end tests: an MCP client talking to the server and a real MySQL.
+"""End-to-end tests of the tools: an MCP client talking to the server and a real MySQL.
 
-Connection details come from the MYSQL_* environment variables (host 127.0.0.1 and user root
-unless set), so CI can point them at a service container. That account must be fully
-privileged, as root is: the tests create a schema and a least-privilege user, and check that
-mysql_query stays read-only for both accounts.
+build_server does not run the startup check of the account, so these tests also show that
+mysql_query's own layers hold for a privileged account.
 """
 
 import json
 import os
 import secrets
 import shlex
-import time
-import tracemalloc
-from collections.abc import AsyncGenerator, Generator
-from contextlib import asynccontextmanager
-from dataclasses import replace
-from typing import Any
+import subprocess
 
-import anyio
 import pytest
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
-from mcp.types import CallToolResult
-from mysql.connector.connection import MySQLConnection
+from support import (
+    ADMIN,
+    SCHEMA,
+    USERS,
+    admin_rows,
+    connect,
+    data,
+    error_text,
+    item_count,
+    query,
+)
 
-from mysqldb_mcp_server import build_server
 from mysqldb_mcp_server.config import Config
-from mysqldb_mcp_server.database import MAX_RESULT_BYTES
 
 pytestmark = pytest.mark.anyio
-
-ADMIN = Config.from_env({"MYSQL_HOST": "127.0.0.1", "MYSQL_USER": "root", **os.environ})
-SCHEMA = f"mcp_test_{secrets.token_hex(4)}"
-BIG_ROWS = 100_000
-USERS = ["reader", "admin"]
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
-def admin_connection() -> MySQLConnection:
-    return MySQLConnection(
-        host=ADMIN.host, port=ADMIN.port, user=ADMIN.user, password=ADMIN.password
-    )
-
-
-def admin_rows(sql: str, params: tuple[Any, ...] = ()) -> list[Any]:
-    connection = admin_connection()
-    try:
-        cursor = connection.cursor()
-        cursor.execute(sql, params)
-        return cursor.fetchall()
-    finally:
-        connection.close()
-
-
-SETUP = [
-    f"CREATE DATABASE {SCHEMA}",
-    f"CREATE TABLE {SCHEMA}.items (id INT PRIMARY KEY, name VARCHAR(20))",
-    f"INSERT INTO {SCHEMA}.items VALUES (1, 'apple'), (2, 'pear'), (3, 'plum')",
-    f"""CREATE FUNCTION {SCHEMA}.add_item() RETURNS INT DETERMINISTIC MODIFIES SQL DATA
-        BEGIN INSERT INTO {SCHEMA}.items VALUES (99, 'injected'); RETURN 1; END""",
-    f"CREATE TABLE {SCHEMA}.big (id INT PRIMARY KEY, payload VARCHAR(1000))",
-    "SET SESSION cte_max_recursion_depth = 1000000",
-    f"""INSERT INTO {SCHEMA}.big WITH RECURSIVE seq (n) AS
-        (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < {BIG_ROWS})
-        SELECT n, REPEAT('x', 1000) FROM seq""",
-    # Zero dates need a lenient sql_mode to be stored.
-    "SET SESSION sql_mode = ''",
-    f"""CREATE TABLE {SCHEMA}.typed (
-        dec_col DECIMAL(30, 10), big_unsigned BIGINT UNSIGNED, small INT, year_col YEAR,
-        float_col FLOAT, double_col DOUBLE, date_col DATE, zero_date DATE,
-        datetime_col DATETIME(3), timestamp_col TIMESTAMP(6) NULL, time_col TIME,
-        long_time TIME(1), json_col JSON, bit_col BIT(64), small_bit BIT(3),
-        set_col SET('a', 'b', 'c'), enum_col ENUM('x', 'y'), text_col TEXT,
-        binary_col BINARY(4), blob_col BLOB, geometry_col GEOMETRY, null_col INT)""",
-    f"""INSERT INTO {SCHEMA}.typed VALUES (
-        '12345678901234567890.0123456789', 18446744073709551615, -42, 2024,
-        1.5, 0.1, '2024-02-29', '0000-00-00',
-        '2024-02-29 13:14:15.123', '2024-02-29 13:14:15.123456', '-01:30:00',
-        '838:59:59.5', '{{"big": 12345678901234567890, "f": 0.5, "list": [1, null]}}',
-        b'1111111111111111111111111111111111111111111111111111111111111111', b'101',
-        'a,c', 'y', 'ğ', 'ab', x'00ff', ST_GeomFromText('POINT(1 2)'), NULL)""",
-]
 
 TYPED_COLUMNS = [
     "DECIMAL", "BIGINT UNSIGNED", "INT", "YEAR", "FLOAT", "DOUBLE", "DATE", "DATE",
@@ -115,70 +58,6 @@ TYPED_ROW = [
     "0x000000000101000000000000000000f03f0000000000000040",
     None,
 ]
-
-
-@pytest.fixture(scope="module")
-def users() -> Generator[dict[str, Config], None, None]:
-    """The schema under test, and Configs for a least-privilege and a privileged account."""
-    reader = f"mcp_test_reader_{secrets.token_hex(4)}"
-    password = secrets.token_hex(16)
-    connection = admin_connection()
-    cursor = connection.cursor()
-    try:
-        for statement in SETUP:
-            cursor.execute(statement)
-        connection.commit()
-        cursor.execute(f"CREATE USER '{reader}'@'%' IDENTIFIED BY '{password}'")
-        # The grants the README recommends.
-        cursor.execute(f"GRANT SELECT, SHOW VIEW ON {SCHEMA}.* TO '{reader}'@'%'")
-        yield {
-            "reader": replace(ADMIN, user=reader, password=password, database=SCHEMA),
-            "admin": replace(ADMIN, database=SCHEMA),
-        }
-    finally:
-        cursor.execute(f"DROP USER IF EXISTS '{reader}'@'%'")
-        cursor.execute(f"DROP DATABASE IF EXISTS {SCHEMA}")
-        connection.close()
-
-
-@asynccontextmanager
-async def connect(config: Config = ADMIN, **overrides: Any) -> AsyncGenerator[Client, None]:
-    async with Client(build_server(replace(config, **overrides)), raise_exceptions=True) as client:
-        yield client
-
-
-async def query(client: Client, sql: str) -> CallToolResult:
-    return await client.call_tool("mysql_query", {"sql": sql})
-
-
-def data(result: CallToolResult) -> dict[str, Any]:
-    assert not result.is_error, result.content
-    assert result.structured_content is not None
-    return result.structured_content
-
-
-def error_text(result: CallToolResult) -> str:
-    assert result.is_error
-    return "".join(block.text for block in result.content if block.type == "text")
-
-
-def item_count() -> int:
-    return admin_rows(f"SELECT COUNT(*) FROM {SCHEMA}.items")[0][0]
-
-
-def running_statements(user: str) -> int:
-    """Statements of this account still running on the server, after a moment to wind down."""
-    sql = (
-        "SELECT COUNT(*) FROM performance_schema.processlist"
-        " WHERE user = %s AND command = 'Query' AND id <> CONNECTION_ID()"
-    )
-    count = admin_rows(sql, (user,))[0][0]
-    for _ in range(20):
-        if count == 0:
-            break
-        time.sleep(0.1)
-        count = admin_rows(sql, (user,))[0][0]
-    return count
 
 
 async def test_only_query_tool_is_listed_by_default() -> None:
@@ -275,10 +154,11 @@ async def test_query_tool_refuses_writes_before_they_reach_mysql(
         "SELECT * FROM items WHERE add_item() = 1",
     ],
 )
-async def test_read_only_transaction_stops_writes_of_a_privileged_account(
+async def test_query_tool_stays_read_only_when_writes_are_allowed(
     users: dict[str, Config], sql: str
 ) -> None:
-    async with connect(users["admin"]) as client:
+    # A privileged account is only accepted with writes allowed; mysql_query still may not write.
+    async with connect(users["admin"], allow_write=True) as client:
         result = await query(client, sql)
 
     message = error_text(result)
@@ -326,78 +206,6 @@ async def test_text_content_is_compact_json_of_the_structured_result() -> None:
     assert data(result)["rows"] == [["ğ;", 1]]
 
 
-@pytest.mark.parametrize("user", USERS)
-async def test_result_is_truncated_at_the_row_cap_and_the_rest_is_not_read(
-    users: dict[str, Config], user: str
-) -> None:
-    async with connect(users[user], max_rows=5) as client:
-        start = time.perf_counter()
-        capped = data(await query(client, "SELECT id FROM big"))
-        elapsed = time.perf_counter() - start
-        exact = data(await query(client, "SELECT id FROM big LIMIT 5"))
-
-    assert (capped["rows"], capped["truncated"]) == ([[1], [2], [3], [4], [5]], True)
-    assert (exact["row_count"], exact["truncated"]) == (5, False)
-    assert elapsed < 1
-    assert running_statements(users[user].user) == 0
-
-
-async def test_result_is_truncated_at_the_size_cap_with_bounded_memory(
-    users: dict[str, Config],
-) -> None:
-    async with connect(users["reader"], max_rows=BIG_ROWS) as client:
-        tracemalloc.start()
-        result = data(await query(client, "SELECT payload FROM big"))
-        _, peak = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
-        huge = data(await query(client, "SELECT REPEAT('a', 1000000) AS s"))
-
-    size = len(json.dumps(result["rows"], ensure_ascii=False).encode())
-    assert result["truncated"] is True
-    assert MAX_RESULT_BYTES * 0.9 < size <= MAX_RESULT_BYTES
-    # The table holds about 100 MB; only about the result itself is held in memory.
-    assert peak < 10 * MAX_RESULT_BYTES
-    assert (huge["rows"], huge["truncated"]) == ([], True)
-
-
-@pytest.mark.parametrize("user", USERS)
-@pytest.mark.parametrize(
-    "sql",
-    [
-        # The hint lifts max_execution_time, so only the deadline stops these.
-        "SELECT /*+ MAX_EXECUTION_TIME(0) */ SLEEP(10)",
-        "SELECT /*+ SET_VAR(max_execution_time = 0) */ MAX(a.id + b.id) FROM big a, big b",
-    ],
-)
-async def test_runaway_statement_is_stopped_on_the_server_at_the_deadline(
-    users: dict[str, Config], user: str, sql: str
-) -> None:
-    async with connect(users[user], query_timeout=1) as client:
-        start = time.perf_counter()
-        result = await query(client, sql)
-        elapsed = time.perf_counter() - start
-        after = data(await query(client, "SELECT 1 AS one"))
-
-    assert "ran longer than the 1-second limit and was stopped" in error_text(result)
-    assert elapsed < 3
-    assert running_statements(users[user].user) == 0
-    assert after["rows"] == [[1]]
-
-
-async def test_concurrent_queries_do_not_clash() -> None:
-    async with connect() as client:
-        results: list[CallToolResult] = []
-
-        async def run(i: int) -> None:
-            results.append(await query(client, f"SELECT {i}, SLEEP(0.2)"))
-
-        async with anyio.create_task_group() as group:
-            for i in range(10):
-                group.start_soon(run, i)
-
-    assert sorted(data(r)["rows"][0][0] for r in results) == list(range(10))
-
-
 async def test_sql_error_is_short_and_actionable() -> None:
     async with connect() as client:
         syntax = error_text(await query(client, "SELECT (1"))
@@ -429,24 +237,6 @@ async def test_wrong_password_is_reported_without_the_password() -> None:
     assert "wrong-password" not in message
 
 
-@pytest.mark.parametrize(
-    ("ssl_mode", "fragment"),
-    [
-        # The server's automatically generated certificate is self-signed.
-        ("VERIFY_CA", "certificate verify failed"),
-        ("REQUIRED", None),
-    ],
-)
-async def test_ssl_mode_is_applied(ssl_mode: str, fragment: str | None) -> None:
-    async with connect(ssl_mode=ssl_mode) as client:
-        result = await query(client, "SHOW SESSION STATUS LIKE 'Ssl_version'")
-
-    if fragment is None:
-        assert data(result)["rows"][0][1].startswith("TLSv1")
-    else:
-        assert fragment in error_text(result)
-
-
 async def test_execute_writes_when_allowed(users: dict[str, Config]) -> None:
     table = f"{SCHEMA}.t_{secrets.token_hex(4)}"
     async with connect(users["admin"], allow_write=True) as client:
@@ -476,32 +266,77 @@ async def test_execute_writes_when_allowed(users: dict[str, Config]) -> None:
     assert drop["rows_affected"] == 0
 
 
-async def test_execute_is_stopped_on_the_server_at_the_deadline(users: dict[str, Config]) -> None:
-    async with connect(users["admin"], allow_write=True, query_timeout=1) as client:
-        result = await client.call_tool(
-            "mysql_execute", {"sql": f"UPDATE {SCHEMA}.items SET name = 'x' WHERE SLEEP(5)"}
-        )
+@pytest.mark.parametrize(
+    ("sql", "message"),
+    [
+        ("SELECT CAST('not json' AS JSON)", "MySQL error 3141: Invalid JSON text"),
+        (
+            "SELECT /*+ MAX_EXECUTION_TIME(100) */ MAX(a.id + b.id) FROM big a, big b",
+            "MySQL error 3024: Query execution was interrupted, maximum statement execution",
+        ),
+    ],
+)
+async def test_server_errors_above_3000_are_reported_as_mysql_errors(
+    users: dict[str, Config], sql: str, message: str
+) -> None:
+    async with connect(users["reader"]) as client:
+        result = await query(client, sql)
 
-    assert "ran longer than the 1-second limit and was stopped" in error_text(result)
-    assert running_statements(ADMIN.user) == 0
-    assert admin_rows(f"SELECT name FROM {SCHEMA}.items WHERE id = 1") == [("apple",)]
+    assert message in error_text(result)
 
 
-async def test_server_runs_over_stdio() -> None:
-    """Start the server as a client would. CI points MYSQL_MCP_COMMAND at the image and wheel."""
-    command = shlex.split(os.environ.get("MYSQL_MCP_COMMAND", "mysqldb-mcp-server"))
-    env = {
+@pytest.mark.parametrize("sql", ["", "  \n "])
+async def test_empty_statement_gets_a_one_line_error(sql: str) -> None:
+    async with connect() as client:
+        message = error_text(await query(client, sql))
+
+    assert message.endswith("The sql argument is empty; send one SQL statement.")
+
+
+def server_command() -> list[str]:
+    """How to start the server. CI points MYSQL_MCP_COMMAND at the wheel and the image."""
+    return shlex.split(os.environ.get("MYSQL_MCP_COMMAND", "mysqldb-mcp-server"))
+
+
+def server_env(config: Config) -> dict[str, str]:
+    return {
         **os.environ,
-        "MYSQL_HOST": ADMIN.host,
-        "MYSQL_PORT": str(ADMIN.port),
-        "MYSQL_USER": ADMIN.user,
-        "MYSQL_PASSWORD": ADMIN.password,
+        "MYSQL_HOST": config.host,
+        "MYSQL_PORT": str(config.port),
+        "MYSQL_USER": config.user,
+        "MYSQL_PASSWORD": config.password,
+        "MYSQL_DATABASE": config.database or "",
         "MYSQL_ALLOW_WRITE": "false",
     }
-    params = StdioServerParameters(command=command[0], args=command[1:], env=env)
+
+
+async def test_server_runs_over_stdio(users: dict[str, Config]) -> None:
+    command = server_command()
+    params = StdioServerParameters(
+        command=command[0], args=command[1:], env=server_env(users["reader"])
+    )
     async with Client(params) as client:
         tools = (await client.list_tools()).tools
-        result = data(await query(client, "SELECT 1 AS one"))
+        result = data(await query(client, "SELECT name FROM items WHERE id = 1"))
 
     assert [tool.name for tool in tools] == ["mysql_query"]
-    assert result["rows"] == [[1]]
+    assert result["rows"] == [["apple"]]
+
+
+def test_server_refuses_to_start_read_only_with_a_privileged_account(
+    users: dict[str, Config],
+) -> None:
+    started = subprocess.run(  # noqa: S603 - the command is the server under test
+        server_command(),
+        env=server_env(users["admin"]),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert started.returncode == 1
+    assert "has privileges beyond reading" in started.stderr
+    assert "MYSQL_ALLOW_WRITE=true" in started.stderr
+    assert started.stdout == ""

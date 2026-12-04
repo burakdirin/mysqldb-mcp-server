@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from mysqldb_mcp_server.config import Config, ConfigError
@@ -15,7 +17,9 @@ def test_defaults() -> None:
     assert (config.query_timeout, config.max_rows) == (30, 1000)
 
 
-def test_values_are_read_from_the_environment() -> None:
+def test_values_are_read_from_the_environment(tmp_path: Path) -> None:
+    ca = tmp_path / "ca.pem"
+    ca.write_text("")
     config = Config.from_env(
         {
             **REQUIRED,
@@ -23,7 +27,7 @@ def test_values_are_read_from_the_environment() -> None:
             "MYSQL_PASSWORD": "pw",
             "MYSQL_DATABASE": "shop",
             "MYSQL_SSL_MODE": "verify_identity",
-            "MYSQL_SSL_CA": "/etc/ssl/ca.pem",
+            "MYSQL_SSL_CA": str(ca),
             "MYSQL_ALLOW_WRITE": "TRUE",
             "MYSQL_QUERY_TIMEOUT": "5",
             "MYSQL_MAX_ROWS": "50",
@@ -31,13 +35,15 @@ def test_values_are_read_from_the_environment() -> None:
     )
 
     assert (config.port, config.password, config.database) == (3307, "pw", "shop")
-    assert (config.ssl_mode, config.ssl_ca) == ("VERIFY_IDENTITY", "/etc/ssl/ca.pem")
+    assert (config.ssl_mode, config.ssl_ca) == ("VERIFY_IDENTITY", str(ca))
     assert config.allow_write is True
     assert (config.query_timeout, config.max_rows) == (5, 50)
 
 
-def test_a_ca_without_a_mode_means_verify_ca() -> None:
-    config = Config.from_env({**REQUIRED, "MYSQL_SSL_CA": "/etc/ssl/ca.pem"})
+def test_a_ca_without_a_mode_means_verify_ca(tmp_path: Path) -> None:
+    ca = tmp_path / "ca.pem"
+    ca.write_text("")
+    config = Config.from_env({**REQUIRED, "MYSQL_SSL_CA": str(ca)})
 
     assert config.ssl_mode == "VERIFY_CA"
 
@@ -49,6 +55,9 @@ def test_a_ca_without_a_mode_means_verify_ca() -> None:
         ({"MYSQL_HOST": "h"}, "MYSQL_USER is required"),
         ({**REQUIRED, "MYSQL_PORT": "abc"}, "MYSQL_PORT must be a whole number"),
         ({**REQUIRED, "MYSQL_PORT": "70000"}, "MYSQL_PORT must be a whole number"),
+        ({**REQUIRED, "MYSQL_PORT": "9" * 5000}, "MYSQL_PORT must be a whole number"),
+        ({**REQUIRED, "MYSQL_PORT": "\u0663\u0663\u0660\u0666"}, "MYSQL_PORT must be a whole"),
+        ({**REQUIRED, "MYSQL_SSL_CA": "/no/such/ca.pem"}, "MYSQL_SSL_CA must name a CA"),
         ({**REQUIRED, "MYSQL_ALLOW_WRITE": "maybe"}, "MYSQL_ALLOW_WRITE must be true or false"),
         ({**REQUIRED, "MYSQL_ALLOW_WRITE": "enabled"}, "MYSQL_ALLOW_WRITE must be true or false"),
         ({**REQUIRED, "MYSQL_SSL_MODE": "VERIFY"}, "MYSQL_SSL_MODE must be one of"),
