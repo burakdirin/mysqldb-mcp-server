@@ -21,26 +21,35 @@ multi-statements, so `SELECT 1; DROP TABLE t` is a syntax error. Every call open
 connection, so `USE`, `SET`, user variables, temporary tables, locks and transactions do not
 carry over to the next call. Use `schema.table` names; `MYSQL_DATABASE` only sets the default.
 
-A call gets `MYSQL_QUERY_TIMEOUT` seconds, including any wait for a free slot (16 calls run at
-once; a call that finds none in time gets a "busy" error). At the deadline the server closes the
-statement's connection, waits half a second for MySQL to notice, and then kills the session, if
-it still exists, with `KILL` from a second connection, after checking that this connection reached the same server
+A call gets `MYSQL_QUERY_TIMEOUT` seconds, including any wait for a free slot. At most 16
+statements run at once, counting those still being stopped; a call that finds no free slot in
+time gets a "busy" error. At the deadline the server closes the statement's connection, waits
+half a second for MySQL to notice, and then kills the session, if it still exists, with `KILL`
+from a second connection, after checking that this connection reached the same server
 (`@@server_uuid`), as it may not behind a proxy. Stopping adds at most 5 seconds to the call;
 if MySQL does not answer in that time, the error says the statement may still be running.
 Killing only after closing matters: MySQL 8.4 and 9.7 can corrupt other clients' TLS
 connections when a session is killed while MySQL is blocked writing to it.
 
 `mysql_query` streams rows and stops at `MYSQL_MAX_ROWS` rows or 24 KB of UTF-8 JSON (column
-names included), whichever comes first; `truncated` is then `true`. The statement is then
-stopped the same way as at the deadline, in the background so the result is not delayed: a
-statement that goes on computing after its first rows does not keep running. A response carries the
-rows twice, as structured content and as the same JSON in text, which keeps it well within
-the roughly 25,000 tokens that clients such as Claude Code accept from a tool.
+names included), whichever comes first; `truncated` is then `true`. The result is returned at
+once, and the statement is stopped the same way as at the deadline, in the background but
+still holding its slot, so a statement that goes on computing after its first rows does not
+keep running. When the server shuts down, it first finishes stopping such statements. A
+response carries the rows twice, as structured content and as the same JSON in text, which
+keeps it well within the roughly 25,000 tokens that clients such as Claude Code accept from a
+tool.
 
-Memory is bounded: `mysql_query` reads at most 256 KB from MySQL per call and `mysql_execute`
-at most 1 MB per row it discards, so 16 calls at once refusing 5 MB rows over TLS keep the
-server process around 150 MB (measured with 1,280 such calls). MySQL itself may still use a lot
-of memory to build large rows.
+Memory is bounded: `mysql_query` reads at most 256 KB of column definitions and 96 KB of rows
+from MySQL per call, and `mysql_execute` at most 1 MB per row it discards, so 16 calls at once
+refusing 5 MB rows over TLS keep the server process around 150 MB (measured with 1,280 such
+calls). MySQL itself may still use a lot of memory to build large rows.
+
+MySQL counts every connection that it accepts but that does not complete toward
+`max_connect_errors` (100 by default), and then refuses every connection from that host until
+`FLUSH HOSTS`. So when a connection cannot be made, the server opens none for 10 seconds, and
+then one at a time until one succeeds; calls in that time fail at once. It opens no connection
+to stop a statement that was never sent.
 
 Values are JSON. `DECIMAL` and integers beyond 2^53 are strings, `DATETIME` and `TIMESTAMP` are
 written like `2024-02-29T13:14:15.123`, `DATE` and `TIME` are as MySQL writes them (including zero
