@@ -11,15 +11,17 @@ A rewrite. Nothing is backward compatible with 0.1.x.
 
 ### Changed (breaking)
 - **Read-only by default.** Writes and DDL need `MYSQL_ALLOW_WRITE=true`; `MYSQL_READONLY` is
-  gone. Without it, the server refuses to start unless the MySQL account may only read
-  (`SELECT`, `SHOW VIEW`, `SHOW DATABASES`, `PROCESS`).
+  gone. Without it, the server refuses to start, and `mysql_query` refuses to run, unless the
+  MySQL account may only read (`SELECT`, `SHOW VIEW`, `SHOW DATABASES`, `PROCESS`); the
+  account is checked at startup and on every call, so MySQL must be reachable at startup.
 - **New tools.** `execute_query` and `connect_database` are replaced by `mysql_query` (only
   reading statements, run in a read-only transaction) and `mysql_execute` (only registered when
   writing is allowed, autocommit). Each call takes one statement on its own connection;
   semicolon-separated batches and `USE` are gone, so use `schema.table` names.
 - **Structured results.** `mysql_query` returns structured output (`columns`, `rows`,
-  `row_count`, `truncated`) with the same data as compact JSON text, streamed and capped by
-  `MYSQL_MAX_ROWS` and 256 KB. `mysql_execute` returns `rows_affected` and `last_insert_id`.
+  `row_count`, `truncated`, `warnings`) with the same data as compact JSON text, streamed and
+  capped by `MYSQL_MAX_ROWS` and 24 KB. `mysql_execute` returns `rows_affected`,
+  `last_insert_id` and `warnings`.
   Errors are tool errors with the MySQL error number and message.
 - **Value representation.** Values are converted per column type: `DECIMAL` and integers beyond
   2^53 as strings, `DATETIME` and `TIMESTAMP` as ISO 8601, `TIME` and zero dates as MySQL writes
@@ -31,8 +33,9 @@ A rewrite. Nothing is backward compatible with 0.1.x.
 - **MCP SDK 2.** Requires `mcp>=2.3` and `mysql-connector-python>=26.10`.
 
 ### Added
-- Every call is bounded by `MYSQL_QUERY_TIMEOUT`; a statement still running then is stopped on
-  the server by killing its connection. The server reads at most 4 MB from MySQL per call.
+- Every call, including waiting for one of 16 slots, is bounded by `MYSQL_QUERY_TIMEOUT`; a
+  statement still running then is stopped on the server by killing its session, only after
+  checking the kill reaches the same server. The server reads at most 4 MB from MySQL per call.
 - A multi-stage Docker image that runs as a non-root user.
 
 ### Fixed

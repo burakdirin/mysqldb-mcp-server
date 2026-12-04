@@ -13,23 +13,27 @@ and runs over stdio. It is tested with MySQL 8.4 and 9.7.
 
 | Tool | Available | What it does |
 | --- | --- | --- |
-| `mysql_query` | always | Runs one reading statement (`SELECT`, `WITH`, `TABLE`, `VALUES`, `SHOW`, `DESC`, `DESCRIBE`, `EXPLAIN`) in a read-only transaction. Returns `columns`, `rows`, `row_count` and a `truncated` flag. |
-| `mysql_execute` | only with `MYSQL_ALLOW_WRITE=true` | Runs one statement that changes data or schema, with autocommit. Returns `rows_affected` and `last_insert_id`; rows it returns are discarded. |
+| `mysql_query` | always | Runs one reading statement (`SELECT`, `WITH`, `TABLE`, `VALUES`, `SHOW`, `DESC`, `DESCRIBE`, `EXPLAIN`) in a read-only transaction. Returns `columns`, `rows`, `row_count`, a `truncated` flag and MySQL's `warnings`. |
+| `mysql_execute` | only with `MYSQL_ALLOW_WRITE=true` | Runs one statement that changes data or schema, with autocommit. Returns `rows_affected`, `last_insert_id` and `warnings`; rows it returns are discarded. |
 
 Both tools take a single `sql` argument holding exactly one statement; the server disables
 multi-statements, so `SELECT 1; DROP TABLE t` is a syntax error. Every call opens its own
 connection, so `USE`, `SET`, user variables, temporary tables, locks and transactions do not
 carry over to the next call. Use `schema.table` names; `MYSQL_DATABASE` only sets the default.
 
-Every call is stopped after `MYSQL_QUERY_TIMEOUT` seconds: the server drops its connection and
-kills it on MySQL with `KILL` from a second connection, which stops the statement. If MySQL
-does not answer that either, the error says the statement may still be running. Up to 32 calls
-run at once; further calls wait for a free slot before their time starts. `mysql_query` streams
-rows and stops at `MYSQL_MAX_ROWS` rows or 256 KB of UTF-8 (column names included), whichever
-comes first; `truncated` is then `true`. The server reads at most 4 MB from MySQL per call
-(per row for `mysql_execute`), so wide rows cannot exhaust its memory; MySQL itself may still
-use a lot of memory to build them. Each response carries the rows twice, as structured content
-and as the same JSON in text.
+A call takes at most `MYSQL_QUERY_TIMEOUT` seconds, including any wait for a free slot (16 calls
+run at once; a call that finds none in time gets a "busy" error). At the deadline the server
+drops the statement's connection and kills its session on MySQL with `KILL` from a second
+connection, after checking that this connection reached the same server (`@@server_uuid`), as
+it may not behind a proxy. If MySQL does not answer, the error says the statement may still be
+running.
+
+`mysql_query` streams rows and stops at `MYSQL_MAX_ROWS` rows or 24 KB of UTF-8 JSON (column
+names included), whichever comes first; `truncated` is then `true`. A response carries the
+rows twice, as structured content and as the same JSON in text, which keeps it well within
+the roughly 25,000 tokens that clients such as Claude Code accept from a tool. The server reads
+at most 4 MB from MySQL per call (per row for `mysql_execute`), so wide rows cannot exhaust its
+memory; MySQL itself may still use a lot of memory to build them.
 
 Values are JSON. `DECIMAL` and integers beyond 2^53 are strings, `DATETIME` and `TIMESTAMP` are
 ISO 8601 (`2024-02-29T13:14:15.123`), `DATE` and `TIME` are as MySQL writes them (including zero
@@ -99,15 +103,15 @@ Invalid values stop the server at startup with a message saying which one.
 | `MYSQL_PASSWORD` | empty | Password. |
 | `MYSQL_DATABASE` | none | Default schema for unqualified table names. |
 | `MYSQL_SSL_MODE` | `PREFERRED`, or `VERIFY_CA` when `MYSQL_SSL_CA` is set | `DISABLED`, `PREFERRED`, `REQUIRED`, `VERIFY_CA` or `VERIFY_IDENTITY`, as in the `mysql` client. Use `VERIFY_IDENTITY` for any server reached over a network. |
-| `MYSQL_SSL_CA` | none | CA certificate file that `VERIFY_CA` and `VERIFY_IDENTITY` trust in addition to the system's CAs, for example your cloud provider's bundle. |
+| `MYSQL_SSL_CA` | none | CA certificate file that `VERIFY_CA` and `VERIFY_IDENTITY` trust in addition to the system's CAs, for example your cloud provider's bundle. Other modes refuse it. |
+| `MYSQL_ALLOW_WRITE` | `false` | Register the `mysql_execute` tool, and allow an account that may write. |
+| `MYSQL_QUERY_TIMEOUT` | `30` | Seconds a call may take before its statement is stopped. |
+| `MYSQL_MAX_ROWS` | `1000` | Most rows `mysql_query` returns. |
 
 `REQUIRED` refuses a server without TLS before sending any credentials. The certificates MySQL
 generates for itself at first start do not pass verification on Python 3.13 and later,
 including the Docker image ("Missing Authority Key Identifier"); give the server a certificate
 from a proper CA to use `VERIFY_CA` or `VERIFY_IDENTITY`.
-| `MYSQL_ALLOW_WRITE` | `false` | Register the `mysql_execute` tool. |
-| `MYSQL_QUERY_TIMEOUT` | `30` | Seconds a call may take before its statement is stopped. |
-| `MYSQL_MAX_ROWS` | `1000` | Most rows `mysql_query` returns. |
 
 ## Security
 
@@ -120,16 +124,26 @@ CREATE USER 'mcp'@'%' IDENTIFIED BY 'your-password';
 GRANT SELECT, SHOW VIEW ON shop.* TO 'mcp'@'%';
 ```
 
-Unless `MYSQL_ALLOW_WRITE=true`, the server checks this at startup and refuses to start if the
-account, with the roles that are active when it logs in, holds any privilege other than
-`SELECT`, `SHOW VIEW`, `SHOW DATABASES`, `PROCESS` and `USAGE`, or if it cannot read the
-account's grants. A read-only transaction cannot stop everything a privileged account can do
-through a `SELECT`: built-in functions that change replication or InnoDB settings, and stored
-functions that run `SET GLOBAL`, both work inside one. `PROCESS` is accepted because it only
-reads, but it shows other sessions' statements, so grant it only if the assistant should see
-them. Grants changed after startup are not checked again. The account needs two connections
-per running call, one for the statement and one to stop it, so keep `max_user_connections`
-above twice the calls you expect at once.
+Unless `MYSQL_ALLOW_WRITE=true`, the server enforces this: it refuses to start, and
+`mysql_query` refuses to run, if the account, with the roles active in its session, holds any
+privilege other than `SELECT`, `SHOW VIEW`, `SHOW DATABASES`, `PROCESS` and `USAGE`, or if its
+grants cannot be read. The check runs at startup and again on every call, so roles activated
+or grants added later are caught too. MySQL must therefore be reachable when the server starts.
+A read-only transaction alone cannot stop what a privileged account can do through a `SELECT`:
+built-in functions that change replication or InnoDB settings, and stored functions that run
+`SET GLOBAL`, work inside one.
+
+What the server cannot check: views and routines with `SQL SECURITY DEFINER` (the default) run
+with their owner's privileges. A read-only account that may select from a view, or execute a
+routine, owned by a more privileged account can do through it whatever the owner allows,
+including changing server settings. Review such objects in the schemas you grant.
+
+Reading has side effects worth knowing. `PROCESS`, or `SELECT` on `performance_schema` (which
+`SELECT ON *.*` includes), shows other sessions' statements. A long read holds metadata locks
+on its tables until the call ends; an `ALTER TABLE` on them waits for it, and queries that
+arrive after the `ALTER` wait behind it. The account needs two connections per running call,
+one for the statement and one to stop it, so keep `max_user_connections` above twice the calls
+you expect at once.
 
 `mysql_query` adds layers on top of the account's privileges:
 
@@ -146,9 +160,10 @@ above twice the calls you expect at once.
 A statement may still load the server until the timeout stops it. Optimizer hints can lift
 MySQL's `max_execution_time`, which is why the server enforces the timeout itself.
 
-Writing is opt-in. With `MYSQL_ALLOW_WRITE=true` the server skips the startup check and also
+Writing is opt-in. With `MYSQL_ALLOW_WRITE=true` the server skips the account check and also
 offers `mysql_execute`, which runs with all privileges of the configured account, including
-`DROP`. Enable it only with an
+`DROP`. `mysql_query` then still refuses writes to tables, but functions the account may run
+can change the server's state, so it is no longer marked read-only. Enable writing only with an
 account whose privileges match what you are willing to let the assistant change, and keep your
 client's tool-call confirmation on. The password is only used to connect; it is never included
 in tool results or error messages.
