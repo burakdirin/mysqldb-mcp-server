@@ -59,7 +59,8 @@ A call is stopped after {config.query_timeout} seconds. Results are capped at \
 were returned, `truncated` is true, so add filters, aggregations or a LIMIT instead of \
 expecting the rest. `warnings` lists MySQL's warnings, such as division by zero. Values are \
 JSON: DECIMAL and integers beyond 2^53 come back as strings, DATE as "2024-02-29", DATETIME \
-and TIMESTAMP as "2024-02-29T13:14:15" (with fractional seconds if the column has them), TIME \
+and TIMESTAMP as "2024-02-29T13:14:15" (with fractional seconds if the column has them, and \
+without a time zone: TIMESTAMP values are in the server's time zone, SELECT @@time_zone), TIME \
 as MySQL writes it (for example "-01:30:00" or "100:00:00"), JSON columns as JSON, BIT as \
 integers, ENUM and SET as their text ("a,b"), and binary strings (BINARY, VARBINARY, BLOB, \
 GEOMETRY, VECTOR) as "0x"-prefixed hex; select ST_AsText(column) or VECTOR_TO_STRING(column) \
@@ -78,7 +79,8 @@ committed, so check with mysql_query.
 Send exactly one statement per call and use `schema.table` names. Every call runs in its own \
 session, so USE, SET, transactions, locks and temporary tables have no effect on later calls. \
 Rows the statement returns are discarded. A call is stopped after {config.query_timeout} \
-seconds. The result has `rows_affected`, `last_insert_id` and MySQL's `warnings`."""
+seconds. The result has `rows_affected` (for a CALL, that of the procedure's last \
+statement), `last_insert_id` and MySQL's `warnings`."""
 
 
 def build_server(config: Config) -> MCPServer:

@@ -17,10 +17,11 @@ READ_ONLY_PRIVILEGES = frozenset({"USAGE", "SELECT", "SHOW VIEW", "SHOW DATABASE
 # How many offending privileges an error names.
 _SHOWN = 5
 
-# Tokens of a SHOW GRANTS line: quoted identifiers (`a``b`) and strings ('a''b') are single
-# tokens, so nothing inside them is read as a keyword or parenthesis.
+# Tokens of a SHOW GRANTS line: quoted identifiers (`a``b`, or "a""b" under ANSI_QUOTES) and
+# strings ('a''b') are single tokens, so nothing inside them is read as a keyword or parenthesis.
 _TOKEN = re.compile(
-    r"\s+|(?P<token>`(?:[^`]|``)*`|'(?:[^'\\]|\\.|'')*'|[A-Za-z0-9_$]+|[(),@.*])", re.DOTALL
+    r"""\s+|(?P<token>`(?:[^`]|``)*`|"(?:[^"]|"")*"|'(?:[^'\\]|\\.|'')*'|[A-Za-z0-9_$]+|[(),@.*])""",
+    re.DOTALL,
 )
 _WORD = re.compile(r"[A-Za-z0-9_$]+")
 _WITH_OPTION = {"WITH GRANT OPTION": "GRANT OPTION", "WITH ADMIN OPTION": "ADMIN OPTION"}
@@ -32,17 +33,20 @@ class AccountError(Exception):
 
 def check_read_only_account(config: Config) -> None:
     """Refuse to start when the account may do more than read."""
+    address = f"{config.host}:{config.port}"
     try:
         connection = connect(config)
-        try:
-            extra = extra_privileges(connection)
-        finally:
-            connection.close()
+    except (MySQLError, OSError) as exc:
+        raise AccountError(f"Cannot connect to MySQL at {address}: {describe(exc)}") from exc
+    try:
+        extra = extra_privileges(connection)
     except (MySQLError, OSError) as exc:
         raise AccountError(
-            f"Could not check the privileges of MySQL user {config.user!r} at "
-            f"{config.host}:{config.port}: {describe(exc)}"
+            f"Could not read the privileges of MySQL user {config.user!r} at {address}: "
+            f"{describe(exc)}"
         ) from exc
+    finally:
+        connection.close()
     if extra:
         raise AccountError(
             f"MySQL user {config.user!r} has privileges beyond reading ({name_privileges(extra)}), "
@@ -95,7 +99,7 @@ def _granted(line: str) -> list[str] | None:
     if option := _WITH_OPTION.get(" ".join(parts[-3:])):
         granted.append(option)
     body = parts[1 : parts.index("TO")]
-    if body[:1] and body[0][0] in "`'":  # A role grant; SHOW GRANTS lists the role's privileges.
+    if body[:1] and body[0][0] in "`'\"":  # A role grant; SHOW GRANTS lists the role's privileges.
         return granted
     privileges = _privilege_list(body)
     return None if privileges is None else granted + privileges

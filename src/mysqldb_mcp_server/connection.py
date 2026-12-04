@@ -1,4 +1,4 @@
-"""Connections to MySQL: bounded reads, a socket that can be cut, and stopping a statement.
+"""Connections to MySQL: bounded reads, a socket that can be cut, and killing a session.
 
 Connector/Python's pure-Python blocking connection is used, from worker threads. Its asyncio
 connection does not check the server's host name under VERIFY_IDENTITY (26.10.0).
@@ -20,8 +20,8 @@ from .config import Config
 
 logger = logging.getLogger(__name__)
 
-# Seconds the separate connection that stops a statement may take for each step.
-KILL_TIMEOUT = 5
+# Seconds the separate connection that kills a session may take for each step.
+KILL_TIMEOUT = 2
 _PACKET_HEADER_LENGTH = 4
 
 
@@ -88,10 +88,39 @@ class Connection(MySQLConnection):
             raise InterfaceError("The server does not offer TLS, which REQUIRED needs.", 2026)
 
     def abort(self) -> None:
-        """Cut the socket, so that a read blocked in another thread returns at once."""
+        """Shut the socket down, so that a read blocked in another thread returns at once.
+
+        The socket is not closed here: the thread using it closes it, as closing it under
+        that thread could hand its number to another connection.
+        """
         if self._socket is not None and self._socket.sock is not None:
             with contextlib.suppress(OSError):
                 self._socket.sock.shutdown(socket.SHUT_RDWR)
+
+    def discard(self) -> None:
+        """Close the socket without telling MySQL, as when a statement may still be sending.
+
+        Closing normally would first read everything the statement has left. With the socket
+        closed, MySQL ends the session the next time it writes to it.
+        """
+        self.abort()
+        if self._socket is not None:
+            self._socket.close_connection()
+        self._release()
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self._release()
+
+    def _release(self) -> None:
+        """Drop the socket, and with it the TLS state and certificates it holds (about 0.5 MB).
+
+        Tracebacks of failed calls keep connections alive in reference cycles until Python's
+        garbage collector runs, which it does not do for memory it does not track.
+        """
+        self._socket = None
 
     def rows(self, sql: str) -> list[tuple[Any, ...]]:
         """All rows of a statement of the server's own, such as SHOW GRANTS."""
@@ -142,6 +171,10 @@ def kill(config: Config, thread_id: int, server_uuid: str) -> bool:
     Every account may kill its own sessions. Behind a proxy or load balancer the new connection
     may reach another server, where the same id is someone else's session, so the kill only
     happens on the server with the given UUID.
+
+    Never kill a session MySQL may be blocked writing to: with TLS, MySQL 8.4 and 9.7 can then
+    write the session's data into other, newly opened connections. Close the session's socket
+    first, so that such a write fails, and give MySQL a moment to notice.
     """
     try:
         killer = connect(config, timeout=KILL_TIMEOUT)
