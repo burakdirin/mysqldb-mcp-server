@@ -35,13 +35,16 @@ connections when a session is killed while MySQL is blocked writing to it.
 names included), whichever comes first; `truncated` is then `true`. The result is returned at
 once, and the statement is stopped the same way as at the deadline, in the background but
 still holding its slot, so a statement that goes on computing after its first rows does not
-keep running. A call the client cancels keeps its slot until its session is over too. When the server shuts
-down, whether stdin closes or it gets SIGTERM, SIGINT or SIGHUP, it refuses new calls, stops
-the statements still running and answers their calls, waiting at most about 7 seconds for
-that; a second signal exits at once, which may leave a statement running. A
+keep running. A call the client cancels keeps its slot until its session is over too. A
 response carries the rows twice, as structured content and as the same JSON in text, which
 keeps it well within the roughly 25,000 tokens that clients such as Claude Code accept from a
 tool.
+
+When the server shuts down, whether stdin closes or it gets SIGTERM, SIGINT or SIGHUP, it
+refuses new calls, stops the statements still running and answers their calls, waiting at
+most about 6 seconds for that. A second signal exits at once, which may leave a statement
+running. A client that stops reading the server's output while it shuts down may get its last
+response cut off.
 
 Memory is bounded: `mysql_query` reads at most 256 KB of column definitions and 96 KB of rows
 from MySQL per call, and `mysql_execute` at most 1 MB per row it discards, so 16 calls at once

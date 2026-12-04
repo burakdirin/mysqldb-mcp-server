@@ -36,12 +36,13 @@ A rewrite. Nothing is backward compatible with 0.1.x.
 - Every call, including waiting for one of 16 slots, gets `MYSQL_QUERY_TIMEOUT` seconds; a
   statement still running then, or one whose result was cut short, is stopped by closing its
   connection and killing its session, only on the same server, which adds at most about 4
-  seconds. At most 16 calls run at once, counting those cancelled or still being stopped, and
-  the server stops statements before it exits, waiting at most about 7 seconds, on stdin
-  closing, SIGTERM, SIGINT or SIGHUP; a second signal exits at once. After a failed connection it opens none for 10 seconds, so a stalled MySQL does not
-  block this host through `max_connect_errors`. Memory is bounded: `mysql_query` reads at most
-  256 KB of column definitions and 96 KB of rows from MySQL per call, `mysql_execute` at most
-  1 MB per row.
+  seconds. At most 16 calls run at once, counting those cancelled or still being stopped.
+- Before it exits, on stdin closing, SIGTERM, SIGINT or SIGHUP, the server stops statements
+  still running, waiting at most about 6 seconds; a second signal exits at once.
+- After a failed connection the server opens none for 10 seconds, so a stalled MySQL does not
+  block this host through `max_connect_errors`.
+- Memory is bounded: `mysql_query` reads at most 256 KB of column definitions and 96 KB of
+  rows from MySQL per call, `mysql_execute` at most 1 MB per row.
 - A multi-stage Docker image that runs as a non-root user.
 
 ### Fixed
