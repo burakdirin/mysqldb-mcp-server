@@ -207,13 +207,16 @@ class Connection(MySQLConnection):
 
 
 def connect(config: Config, gate: ConnectGate, *, timeout: int | None = None) -> Connection:
-    """Open a connection; `timeout` bounds connecting and every later read and write."""
-    io_timeout = timeout or config.query_timeout + KILL_TIMEOUT
+    """Open a connection; `timeout` bounds connecting and every later read and write.
+
+    By default the timeout is a little longer than the call's, as a safety net: the call's
+    deadline gives up on the connection before it expires.
+    """
     with gate.attempt(f"{config.host}:{config.port}"):
-        return _open(config, timeout or config.query_timeout, io_timeout)
+        return _open(config, timeout or config.query_timeout + KILL_TIMEOUT)
 
 
-def _open(config: Config, connect_timeout: int, io_timeout: int) -> Connection:
+def _open(config: Config, timeout: int) -> Connection:
     return Connection(
         require_tls=config.ssl_mode == "REQUIRED",
         host=config.host,
@@ -225,10 +228,9 @@ def _open(config: Config, connect_timeout: int, io_timeout: int) -> Connection:
         client_flags=[-ClientFlag.MULTI_STATEMENTS],
         allow_local_infile=False,
         autocommit=True,
-        connection_timeout=connect_timeout,
-        # A safety net: the deadline cuts the socket long before these expire.
-        read_timeout=io_timeout,
-        write_timeout=io_timeout,
+        connection_timeout=timeout,
+        read_timeout=timeout,
+        write_timeout=timeout,
         ssl_disabled=config.ssl_mode == "DISABLED",
         ssl_ca=config.ssl_ca,
         ssl_verify_cert=config.ssl_mode in ("VERIFY_CA", "VERIFY_IDENTITY"),
