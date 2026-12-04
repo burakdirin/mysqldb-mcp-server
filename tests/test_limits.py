@@ -21,6 +21,7 @@ from mysql.connector.errors import Error as MySQLError
 from support import (
     ADMIN,
     BIG_ROWS,
+    HEAVY_TAIL,
     SCHEMA,
     USERS,
     admin_rows,
@@ -34,7 +35,7 @@ from support import (
 )
 
 from mysqldb_mcp_server.config import Config
-from mysqldb_mcp_server.connection import ConnectGate, kill
+from mysqldb_mcp_server.connection import KILL_TIMEOUT, ConnectGate, kill
 from mysqldb_mcp_server.connection import connect as connect_mysql
 from mysqldb_mcp_server.database import CONCURRENT_CALLS, STOP_SECONDS
 from mysqldb_mcp_server.results import (
@@ -49,12 +50,6 @@ QUERY_READ_LIMIT = METADATA_READ_LIMIT + ROWS_READ_LIMIT
 
 pytestmark = pytest.mark.anyio
 
-# The first branch sends more than a 5-row result can hold (80 KB, enough for MySQL to flush its
-# network buffer); the second then scans without sending anything, with no time limit.
-HEAVY_TAIL = (
-    "SELECT /*+ SET_VAR(max_execution_time = 0) */ REPEAT('x', 4000) AS x FROM big"
-    " WHERE id <= 20 UNION ALL SELECT MAX(a.id + b.id) FROM big a, big b"
-)
 TLS_STRESS_CALLS = int(os.environ.get("MYSQL_TEST_TLS_STRESS_CALLS", "320"))
 
 
@@ -308,7 +303,7 @@ async def test_no_call_takes_longer_than_its_timeout_while_the_server_is_busy(
                 outcomes.append("ran")
             elif "The server is busy" in error_text(result):
                 outcomes.append("busy")
-            elif " s for other calls to finish" in error_text(result):
+            elif "other calls to finish" in error_text(result):
                 outcomes.append("waited")
 
         async with anyio.create_task_group() as group:
@@ -331,14 +326,16 @@ class FreezableProxy:
     server let go of them.
     """
 
-    def __init__(self, target: tuple[str, int]) -> None:
+    def __init__(self, target: tuple[str, int], *, connect_delay: float = 0) -> None:
         self._target = target
+        self._connect_delay = connect_delay
         self._listener = socket.create_server(("127.0.0.1", 0))
         self.port: int = self._listener.getsockname()[1]
         self.frozen = threading.Event()
         self._lock = threading.Condition()
         self._sockets: list[socket.socket] = []
         self.open_clients = 0
+        self.most_open = 0
         self.accepted = 0
         threading.Thread(target=self._accept, daemon=True).start()
 
@@ -348,19 +345,22 @@ class FreezableProxy:
                 client, _ = self._listener.accept()
             except OSError:
                 return
-            upstream = None if self.frozen.is_set() else socket.create_connection(self._target)
             with self._lock:
                 self.open_clients += 1
+                self.most_open = max(self.most_open, self.open_clients)
                 self.accepted += 1
-                self._sockets += [client] if upstream is None else [client, upstream]
-            if upstream is not None:
-                threading.Thread(target=self._pump, args=(upstream, client), daemon=True).start()
-            threading.Thread(
-                target=self._pump,
-                args=(client, upstream),
-                kwargs={"from_client": True},
-                daemon=True,
-            ).start()
+                self._sockets.append(client)
+            threading.Thread(target=self._serve, args=(client,), daemon=True).start()
+
+    def _serve(self, client: socket.socket) -> None:
+        """Connect to MySQL, after the delay, and forward both ways."""
+        time.sleep(self._connect_delay)
+        upstream = None if self.frozen.is_set() else socket.create_connection(self._target)
+        if upstream is not None:
+            with self._lock:
+                self._sockets.append(upstream)
+            threading.Thread(target=self._pump, args=(upstream, client), daemon=True).start()
+        self._pump(client, upstream, from_client=True)
 
     def _pump(
         self, source: socket.socket, sink: socket.socket | None, *, from_client: bool = False
@@ -387,8 +387,8 @@ class FreezableProxy:
 
 
 @contextmanager
-def freezable_proxy() -> Generator[FreezableProxy, None, None]:
-    proxy = FreezableProxy((ADMIN.host, ADMIN.port))
+def freezable_proxy(connect_delay: float = 0) -> Generator[FreezableProxy, None, None]:
+    proxy = FreezableProxy((ADMIN.host, ADMIN.port), connect_delay=connect_delay)
     try:
         yield proxy
     finally:
@@ -420,7 +420,7 @@ async def test_server_that_stops_responding_is_reported_and_let_go(
     ):
         admin_rows(f"KILL {thread_id}")
 
-    assert "MySQL did not respond to the request to stop it, so it may still be running" in message
+    assert "It could not be stopped (MySQL did not respond), so it may still be running" in message
     # The timeout, then at most STOP_SECONDS to try stopping the statement.
     assert elapsed < 2 + STOP_SECONDS + 0.5
     assert all_closed
@@ -467,8 +467,8 @@ def test_kill_only_acts_on_the_server_the_session_is_on(users: dict[str, Config]
     finally:
         session.shutdown()
 
-    assert (elsewhere, alive) == (False, [(1,)])
-    assert (here, gone) == (True, [(0,)])
+    assert (elsewhere, alive) == ("a new connection reached another MySQL server", [(1,)])
+    assert (here, gone) == (None, [(0,)])
 
 
 @pytest.mark.parametrize(
@@ -600,6 +600,8 @@ async def test_no_connection_is_opened_for_a_while_after_one_failed(
         config = replace(users["reader"], host="127.0.0.1", port=proxy.port, query_timeout=1)
         async with connect(config) as client:
             first = error_text(await query(client, "SELECT 1"))
+            # The attempt itself fails at its own timeout, a little after the call's deadline.
+            await anyio.sleep(KILL_TIMEOUT + 0.5)
             start = time.perf_counter()
             second = error_text(await query(client, "SELECT 1"))
             elapsed = time.perf_counter() - start
@@ -647,3 +649,25 @@ async def test_shutting_down_stops_cut_short_statements_first(users: dict[str, C
 
     assert result["truncated"] is True
     assert running_statements(users["reader"].user) == 0
+
+
+async def test_cancelled_calls_count_toward_the_concurrency_limit(
+    users: dict[str, Config],
+) -> None:
+    """A call the client cancels holds its slot until its session is over.
+
+    MySQL answers each connection only after a second here, so every cancelled call would
+    otherwise leave a connection behind while new calls open more.
+    """
+    with freezable_proxy(connect_delay=1) as proxy:
+        config = replace(users["reader"], port=proxy.port)
+        async with connect(config) as client:
+            # One after the other, each cancelled long before MySQL answers.
+            for _ in range(4 * CONCURRENT_CALLS):
+                with anyio.move_on_after(0.02):
+                    await query(client, "SELECT 1")
+        most_open = proxy.most_open
+        all_closed = await anyio.to_thread.run_sync(proxy.wait_closed, 10)
+
+    assert 0 < most_open <= CONCURRENT_CALLS
+    assert all_closed

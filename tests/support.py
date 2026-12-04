@@ -30,6 +30,12 @@ ADMIN = replace(
 SCHEMA = f"mcp_test_{secrets.token_hex(4)}"
 BIG_ROWS = 100_000
 USERS = ["reader", "admin"]
+# The first branch sends more than a 5-row result can hold (80 KB, enough for MySQL to flush its
+# network buffer); the second then scans without sending anything, with no time limit.
+HEAVY_TAIL = (
+    "SELECT /*+ SET_VAR(max_execution_time = 0) */ REPEAT('x', 4000) AS x FROM big"
+    " WHERE id <= 20 UNION ALL SELECT MAX(a.id + b.id) FROM big a, big b"
+)
 
 
 def admin_connection() -> MySQLConnection:
