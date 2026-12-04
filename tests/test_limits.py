@@ -13,6 +13,8 @@ from dataclasses import replace
 
 import anyio
 import pytest
+from mcp import Client
+from mcp.client.stdio import StdioServerParameters
 from mcp.types import CallToolResult
 from mysql.connector.connection import MySQLConnection
 from mysql.connector.errors import Error as MySQLError
@@ -27,21 +29,32 @@ from support import (
     error_text,
     query,
     running_statements,
+    server_command,
+    server_env,
 )
 
 from mysqldb_mcp_server.config import Config
+from mysqldb_mcp_server.connection import ConnectGate, kill
 from mysqldb_mcp_server.connection import connect as connect_mysql
-from mysqldb_mcp_server.connection import kill
-from mysqldb_mcp_server.database import (
-    CONCURRENT_CALLS,
+from mysqldb_mcp_server.database import CONCURRENT_CALLS, STOP_SECONDS
+from mysqldb_mcp_server.results import (
     EXECUTE_ROW_LIMIT,
     MAX_RESULT_BYTES,
-    QUERY_READ_LIMIT,
-    STOP_SECONDS,
+    METADATA_READ_LIMIT,
+    ROWS_READ_LIMIT,
 )
+
+# What mysql_query may read from MySQL per call.
+QUERY_READ_LIMIT = METADATA_READ_LIMIT + ROWS_READ_LIMIT
 
 pytestmark = pytest.mark.anyio
 
+# The first branch sends more than a 5-row result can hold (80 KB, enough for MySQL to flush its
+# network buffer); the second then scans without sending anything, with no time limit.
+HEAVY_TAIL = (
+    "SELECT /*+ SET_VAR(max_execution_time = 0) */ REPEAT('x', 4000) AS x FROM big"
+    " WHERE id <= 20 UNION ALL SELECT MAX(a.id + b.id) FROM big a, big b"
+)
 TLS_STRESS_CALLS = int(os.environ.get("MYSQL_TEST_TLS_STRESS_CALLS", "320"))
 
 
@@ -65,21 +78,49 @@ async def test_result_is_truncated_at_the_row_cap_and_the_rest_is_not_read(
 async def test_statement_that_goes_on_computing_after_a_full_result_is_stopped(
     users: dict[str, Config], user: str
 ) -> None:
-    # The first branch sends more than the result can hold (80 KB, enough for MySQL to flush
-    # its network buffer); the second then scans without sending anything, with no
-    # server-side time limit.
-    sql = (
-        "SELECT /*+ SET_VAR(max_execution_time = 0) */ REPEAT('x', 4000) AS x FROM big"
-        " WHERE id <= 20 UNION ALL SELECT MAX(a.id + b.id) FROM big a, big b"
-    )
     async with connect(users[user], max_rows=5) as client:
         start = time.perf_counter()
-        result = data(await query(client, sql))
+        result = data(await query(client, HEAVY_TAIL))
         elapsed = time.perf_counter() - start
 
     assert (result["row_count"], result["truncated"]) == (5, True)
     assert elapsed < 1
     assert running_statements(users[user].user) == 0
+
+
+async def test_statements_being_stopped_count_toward_the_concurrency_limit(
+    users: dict[str, Config],
+) -> None:
+    reader = users["reader"]
+    most = 0
+    done = threading.Event()
+
+    def watch() -> None:
+        nonlocal most
+        sql = "SELECT COUNT(*) FROM performance_schema.processlist WHERE user = %s"
+        while not done.is_set():
+            most = max(most, admin_rows(sql + " AND command = 'Query'", (reader.user,))[0][0])
+            time.sleep(0.05)
+
+    watcher = threading.Thread(target=watch)
+    watcher.start()
+    try:
+        async with connect(reader, max_rows=5) as client:
+            results: list[CallToolResult] = []
+
+            async def run() -> None:
+                results.append(await query(client, HEAVY_TAIL))
+
+            async with anyio.create_task_group() as group:
+                for _ in range(3 * CONCURRENT_CALLS):
+                    group.start_soon(run)
+    finally:
+        done.set()
+        watcher.join()
+
+    assert [data(r)["truncated"] for r in results] == [True] * (3 * CONCURRENT_CALLS)
+    assert 0 < most <= CONCURRENT_CALLS
+    assert running_statements(reader.user) == 0
 
 
 async def test_result_is_truncated_at_the_size_cap_with_bounded_memory(
@@ -218,13 +259,18 @@ async def test_execute_refuses_to_read_a_wide_row(users: dict[str, Config]) -> N
     assert peak < 4 * EXECUTE_ROW_LIMIT
 
 
-async def test_column_names_count_toward_the_size_cap(users: dict[str, Config]) -> None:
-    columns = ", ".join(f"{i} AS `{'c' * 200}{i}`" for i in range(2000))
+@pytest.mark.parametrize("count", [150, 600, 634, 635, 636, 1100, 1200, 2000])
+async def test_column_names_count_toward_the_size_cap(users: dict[str, Config], count: int) -> None:
+    # Around 1,100 such columns their definitions fill the read limit for them.
+    columns = ", ".join(f"{i} AS `{'c' * 200}{i}`" for i in range(count))
     async with connect(users["reader"]) as client:
-        result = await query(client, f"SELECT {columns} FROM items WHERE 0")
+        result = await query(client, f"SELECT {columns} FROM items")
+        after = data(await query(client, "SELECT 1 AS one"))
 
-    assert "too many columns, or column names too long" in error_text(result)
-    assert len(error_text(result)) < 300
+    assert error_text(result).endswith(
+        "The result has too many columns, or column names too long, to return; select fewer."
+    )
+    assert after["rows"] == [[1]]
 
 
 async def test_calls_beyond_the_concurrency_limit_wait_for_a_slot(
@@ -291,6 +337,7 @@ class FreezableProxy:
         self._lock = threading.Condition()
         self._sockets: list[socket.socket] = []
         self.open_clients = 0
+        self.accepted = 0
         threading.Thread(target=self._accept, daemon=True).start()
 
     def _accept(self) -> None:
@@ -302,6 +349,7 @@ class FreezableProxy:
             upstream = None if self.frozen.is_set() else socket.create_connection(self._target)
             with self._lock:
                 self.open_clients += 1
+                self.accepted += 1
                 self._sockets += [client] if upstream is None else [client, upstream]
             if upstream is not None:
                 threading.Thread(target=self._pump, args=(upstream, client), daemon=True).start()
@@ -403,13 +451,14 @@ async def test_certificates_from_the_given_ca_are_verified(
 
 def test_kill_only_acts_on_the_server_the_session_is_on(users: dict[str, Config]) -> None:
     config = users["reader"]
-    session = connect_mysql(config)
+    gate = ConnectGate()
+    session = connect_mysql(config, gate)
     try:
         thread_id, server_uuid = session.identity()
 
-        elsewhere = kill(config, thread_id, "00000000-0000-0000-0000-000000000000")
+        elsewhere = kill(config, gate, thread_id, "00000000-0000-0000-0000-000000000000")
         alive = session.rows("SELECT 1")
-        here = kill(config, thread_id, server_uuid)
+        here = kill(config, gate, thread_id, server_uuid)
         gone = admin_rows(
             "SELECT COUNT(*) FROM performance_schema.processlist WHERE id = %s", (thread_id,)
         )
@@ -539,3 +588,60 @@ async def test_required_refuses_a_server_without_tls_before_authenticating(
     assert bool(received) is sends_credentials
     if not sends_credentials:
         assert "The server does not offer TLS, which REQUIRED needs." in message
+
+
+async def test_no_connection_is_opened_for_a_while_after_one_failed(
+    users: dict[str, Config],
+) -> None:
+    with freezable_proxy() as proxy:
+        proxy.frozen.set()
+        config = replace(users["reader"], host="127.0.0.1", port=proxy.port, query_timeout=1)
+        async with connect(config) as client:
+            first = error_text(await query(client, "SELECT 1"))
+            start = time.perf_counter()
+            second = error_text(await query(client, "SELECT 1"))
+            elapsed = time.perf_counter() - start
+        accepted = proxy.accepted
+
+    assert "Timed out connecting to MySQL" in first
+    assert "did not accept a recent connection, so none is opened for a while" in second
+    assert "max_connect_errors" in second
+    assert elapsed < 0.2
+    # No connection to kill anything was opened either, as the first never got that far.
+    assert accepted == 1
+
+
+@pytest.mark.parametrize(
+    ("account", "sql", "connections"),
+    [
+        # Read to the end: nothing to stop.
+        ("reader", "SELECT name FROM items", 1),
+        # Refused before the statement is sent: nothing to stop.
+        ("admin", "SELECT 1", 1),
+        # Cut short: the session is killed from a second connection.
+        ("reader", "SELECT id FROM big", 2),
+    ],
+)
+async def test_a_kill_connection_is_only_opened_for_a_statement_that_may_be_running(
+    users: dict[str, Config], account: str, sql: str, connections: int
+) -> None:
+    with freezable_proxy() as proxy:
+        # The admin account is not read-only; with writes disallowed, mysql_query refuses it.
+        config = replace(users[account], port=proxy.port, allow_write=False, max_rows=5)
+        async with connect(config) as client:
+            await query(client, sql)
+        accepted = proxy.accepted
+
+    assert accepted == connections
+
+
+async def test_shutting_down_stops_cut_short_statements_first(users: dict[str, Config]) -> None:
+    """A client that closes the server right after a cut-short result must not leave it running."""
+    command = server_command()
+    env = {**server_env(users["reader"]), "MYSQL_MAX_ROWS": "5"}
+    params = StdioServerParameters(command=command[0], args=command[1:], env=env)
+    async with Client(params) as client:
+        result = data(await query(client, HEAVY_TAIL))
+
+    assert result["truncated"] is True
+    assert running_statements(users["reader"].user) == 0

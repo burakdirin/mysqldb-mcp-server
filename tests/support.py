@@ -7,6 +7,7 @@ privileged, as root is: the tests create a schema, a routine and users.
 
 import os
 import secrets
+import shlex
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -85,3 +86,20 @@ def running_statements(user: str) -> int:
         time.sleep(0.1)
         count = admin_rows(sql, (user,))[0][0]
     return count
+
+
+def server_command() -> list[str]:
+    """How to start the server. CI points MYSQL_MCP_COMMAND at the wheel and the image."""
+    return shlex.split(os.environ.get("MYSQL_MCP_COMMAND", "mysqldb-mcp-server"))
+
+
+def server_env(config: Config) -> dict[str, str]:
+    return {
+        **os.environ,
+        "MYSQL_HOST": config.host,
+        "MYSQL_PORT": str(config.port),
+        "MYSQL_USER": config.user,
+        "MYSQL_PASSWORD": config.password,
+        "MYSQL_DATABASE": config.database or "",
+        "MYSQL_ALLOW_WRITE": "false",
+    }

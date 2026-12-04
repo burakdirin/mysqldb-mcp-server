@@ -5,9 +5,7 @@ mysql_query's own layers hold for a privileged account.
 """
 
 import json
-import os
 import secrets
-import shlex
 import subprocess
 
 import pytest
@@ -23,6 +21,8 @@ from support import (
     error_text,
     item_count,
     query,
+    server_command,
+    server_env,
 )
 
 from mysqldb_mcp_server.config import Config
@@ -314,23 +314,6 @@ async def test_empty_statement_gets_a_one_line_error(sql: str) -> None:
         message = error_text(await query(client, sql))
 
     assert message.endswith("The sql argument is empty; send one SQL statement.")
-
-
-def server_command() -> list[str]:
-    """How to start the server. CI points MYSQL_MCP_COMMAND at the wheel and the image."""
-    return shlex.split(os.environ.get("MYSQL_MCP_COMMAND", "mysqldb-mcp-server"))
-
-
-def server_env(config: Config) -> dict[str, str]:
-    return {
-        **os.environ,
-        "MYSQL_HOST": config.host,
-        "MYSQL_PORT": str(config.port),
-        "MYSQL_USER": config.user,
-        "MYSQL_PASSWORD": config.password,
-        "MYSQL_DATABASE": config.database or "",
-        "MYSQL_ALLOW_WRITE": "false",
-    }
 
 
 async def test_server_runs_over_stdio(users: dict[str, Config]) -> None:
