@@ -1,0 +1,46 @@
+name: Latest Connector/Python
+
+# The server overrides protected parts of Connector/Python and pins it below the next major
+# version. This runs the tests against the newest release regardless of that bound, so the
+# bound can be raised as soon as a new release works.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:9.7
+        env:
+          MYSQL_ROOT_PASSWORD: ci
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_USER: root
+      MYSQL_PASSWORD: ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          python-version: "3.14"
+      - run: uv sync --locked
+      - name: Install the newest Connector/Python, ignoring the project's bound
+        run: |
+          uv pip install --upgrade mysql-connector-python
+          uv pip show mysql-connector-python | grep Version
+      - run: uv run --no-sync pyright
+      - run: uv run --no-sync pytest
