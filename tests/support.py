@@ -20,7 +20,12 @@ from mysql.connector.connection import MySQLConnection
 from mysqldb_mcp_server import build_server
 from mysqldb_mcp_server.config import Config
 
-ADMIN = Config.from_env({"MYSQL_HOST": "127.0.0.1", "MYSQL_USER": "root", **os.environ})
+# A privileged account may only be used with writes allowed, as the server checks on every
+# mysql_query call; its mysql_query still runs in a read-only transaction.
+ADMIN = replace(
+    Config.from_env({"MYSQL_HOST": "127.0.0.1", "MYSQL_USER": "root", **os.environ}),
+    allow_write=True,
+)
 SCHEMA = f"mcp_test_{secrets.token_hex(4)}"
 BIG_ROWS = 100_000
 USERS = ["reader", "admin"]

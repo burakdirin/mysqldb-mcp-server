@@ -61,7 +61,7 @@ TYPED_ROW = [
 
 
 async def test_only_query_tool_is_listed_by_default() -> None:
-    async with connect() as client:
+    async with connect(allow_write=False) as client:
         tools = (await client.list_tools()).tools
 
     assert [t.name for t in tools] == ["mysql_query"]
@@ -69,6 +69,7 @@ async def test_only_query_tool_is_listed_by_default() -> None:
     assert annotations is not None
     assert (annotations.read_only_hint, annotations.open_world_hint) == (True, False)
     assert tools[0].output_schema is not None
+    assert "an account that may only read" in (tools[0].description or "")
 
 
 async def test_execute_tool_is_listed_when_writes_are_allowed() -> None:
@@ -79,6 +80,21 @@ async def test_execute_tool_is_listed_when_writes_are_allowed() -> None:
     annotations = tools["mysql_execute"].annotations
     assert annotations is not None
     assert (annotations.read_only_hint, annotations.destructive_hint) == (False, True)
+    # With an account that may write, functions can change the server through mysql_query.
+    query_tool = tools["mysql_query"]
+    assert query_tool.annotations is not None
+    assert query_tool.annotations.read_only_hint is False
+    assert "can still change the server's state" in (query_tool.description or "")
+    assert "may only read" not in (query_tool.description or "")
+
+
+async def test_descriptions_state_the_limits() -> None:
+    async with connect(allow_write=True, query_timeout=12, max_rows=345) as client:
+        tools = {t.name: t.description or "" for t in (await client.list_tools()).tools}
+
+    assert "stopped after 12 seconds" in tools["mysql_query"]
+    assert "capped at 345 rows and 24 KB of JSON" in tools["mysql_query"]
+    assert "stopped after 12 seconds" in tools["mysql_execute"]
 
 
 @pytest.mark.parametrize("user", USERS)
@@ -256,13 +272,20 @@ async def test_execute_writes_when_allowed(users: dict[str, Config]) -> None:
             "mysql_execute", {"sql": f"INSERT INTO {table} (a) VALUES (4); DROP TABLE {table}"}
         )
         select = data(await client.call_tool("mysql_execute", {"sql": "SELECT * FROM big"}))
+        duplicate = data(
+            await client.call_tool(
+                "mysql_execute", {"sql": f"INSERT IGNORE INTO {table} (id, a) VALUES (1, 9)"}
+            )
+        )
         drop = data(await client.call_tool("mysql_execute", {"sql": f"DROP TABLE {table}"}))
 
-    assert create == {"rows_affected": 0, "last_insert_id": 0}
-    assert insert == {"rows_affected": 3, "last_insert_id": 1}
+    assert create == {"rows_affected": 0, "last_insert_id": 0, "warnings": []}
+    assert insert == {"rows_affected": 3, "last_insert_id": 1, "warnings": []}
     assert rows["rows"] == [["6"]]
     assert "MySQL error 1064" in error_text(several)
-    assert select == {"rows_affected": 0, "last_insert_id": 0}
+    assert select == {"rows_affected": 0, "last_insert_id": 0, "warnings": []}
+    assert duplicate["rows_affected"] == 0
+    assert duplicate["warnings"][0].startswith("Warning 1062: Duplicate entry '1'")
     assert drop["rows_affected"] == 0
 
 
@@ -340,3 +363,19 @@ def test_server_refuses_to_start_read_only_with_a_privileged_account(
     assert "has privileges beyond reading" in started.stderr
     assert "MYSQL_ALLOW_WRITE=true" in started.stderr
     assert started.stdout == ""
+
+
+async def test_warnings_are_returned() -> None:
+    async with connect() as client:
+        result = data(await query(client, "SELECT 1 / 0 AS ratio"))
+
+    assert result["rows"] == [[None]]
+    assert result["warnings"] == ["Warning 1365: Division by 0"]
+
+
+async def test_misspelled_statement_is_not_pointed_to_writes() -> None:
+    async with connect() as client:
+        message = error_text(await query(client, "SELEC 1"))
+
+    assert message.endswith("DESCRIBE or EXPLAIN. Check the start of the statement.")
+    assert "MYSQL_ALLOW_WRITE" not in message

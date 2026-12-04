@@ -28,7 +28,9 @@ from support import (
 )
 
 from mysqldb_mcp_server.config import Config
-from mysqldb_mcp_server.database import MAX_RESULT_BYTES, READ_LIMIT
+from mysqldb_mcp_server.connection import connect as connect_mysql
+from mysqldb_mcp_server.connection import kill
+from mysqldb_mcp_server.database import CONCURRENT_CALLS, MAX_RESULT_BYTES, READ_LIMIT
 
 pytestmark = pytest.mark.anyio
 
@@ -57,14 +59,15 @@ async def test_result_is_truncated_at_the_size_cap_with_bounded_memory(
         result = data(await query(client, "SELECT payload FROM big"))
         _, peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
-        huge = data(await query(client, "SELECT REPEAT('a', 1000000) AS s"))
+        huge = error_text(await query(client, "SELECT id, REPEAT('a', 30000) AS s FROM big"))
 
     size = len(json.dumps(result["rows"], ensure_ascii=False).encode())
     assert result["truncated"] is True
     assert MAX_RESULT_BYTES * 0.9 < size <= MAX_RESULT_BYTES
-    # The table holds about 100 MB; only about the result itself is held in memory.
-    assert peak < 10 * MAX_RESULT_BYTES
-    assert (huge["rows"], huge["truncated"]) == ([], True)
+    # The table holds about 100 MB; only a little more than the result is held in memory.
+    assert peak < 2 * 1024 * 1024
+    assert "The first row is larger than the 24 KB result limit" in huge
+    assert "SUBSTRING(column, 1, 200)" in huge
 
 
 @pytest.mark.parametrize("user", USERS)
@@ -140,11 +143,11 @@ async def test_wide_rows_are_not_read_into_memory(users: dict[str, Config]) -> N
     sql = "SELECT REPEAT('a', 20000000) AS a, REPEAT('b', 20000000) AS b, REPEAT('c', 20000000)"
     async with connect(users["reader"]) as client:
         tracemalloc.start()
-        result = data(await query(client, sql))
+        result = await query(client, sql)
         _, peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
 
-    assert (result["rows"], result["truncated"]) == ([], True)
+    assert "The first row is larger than the 24 KB result limit" in error_text(result)
     assert peak < 3 * READ_LIMIT
 
 
@@ -170,20 +173,50 @@ async def test_column_names_count_toward_the_size_cap(users: dict[str, Config]) 
     assert len(error_text(result)) < 300
 
 
-async def test_more_calls_than_threads_wait_instead_of_timing_out(
+async def test_calls_beyond_the_concurrency_limit_wait_for_a_slot(
     users: dict[str, Config],
 ) -> None:
+    calls = 2 * CONCURRENT_CALLS + 8
     async with connect(users["reader"], query_timeout=3) as client:
         results: list[CallToolResult] = []
 
         async def run() -> None:
-            results.append(await query(client, "SELECT SLEEP(1) AS slept"))
+            results.append(await query(client, "SELECT SLEEP(0.5) AS slept"))
 
         async with anyio.create_task_group() as group:
-            for _ in range(60):
+            for _ in range(calls):
                 group.start_soon(run)
 
-    assert [data(r)["rows"] for r in results] == [[[0]]] * 60
+    assert [data(r)["rows"] for r in results] == [[[0]]] * calls
+
+
+async def test_no_call_takes_longer_than_its_timeout_while_the_server_is_busy(
+    users: dict[str, Config],
+) -> None:
+    outcomes: list[str] = []
+    durations: list[float] = []
+    async with connect(users["reader"], query_timeout=3) as client:
+
+        async def run() -> None:
+            start = time.perf_counter()
+            result = await query(client, "SELECT SLEEP(2) AS slept")
+            durations.append(time.perf_counter() - start)
+            if not result.is_error:
+                outcomes.append("ran")
+            elif "The server is busy" in error_text(result):
+                outcomes.append("busy")
+            elif " s for other calls to finish" in error_text(result):
+                outcomes.append("ran out of time after waiting")
+
+        async with anyio.create_task_group() as group:
+            for _ in range(3 * CONCURRENT_CALLS):
+                group.start_soon(run)
+
+    assert len(outcomes) == 3 * CONCURRENT_CALLS
+    assert outcomes.count("ran") == CONCURRENT_CALLS
+    assert set(outcomes) == {"ran", "busy", "ran out of time after waiting"}
+    assert max(durations) < 3.5
+    assert running_statements(users["reader"].user) == 0
 
 
 class FreezableProxy:
@@ -308,3 +341,22 @@ async def test_certificates_from_the_given_ca_are_verified(
         assert data(result)["rows"][0][1].startswith("TLSv1")
     else:
         assert fragment in error_text(result)
+
+
+def test_kill_only_acts_on_the_server_the_session_is_on(users: dict[str, Config]) -> None:
+    config = users["reader"]
+    session = connect_mysql(config)
+    try:
+        thread_id, server_uuid = session.identity()
+
+        elsewhere = kill(config, thread_id, "00000000-0000-0000-0000-000000000000")
+        alive = session.rows("SELECT 1")
+        here = kill(config, thread_id, server_uuid)
+        gone = admin_rows(
+            "SELECT COUNT(*) FROM performance_schema.processlist WHERE id = %s", (thread_id,)
+        )
+    finally:
+        session.shutdown()
+
+    assert (elsewhere, alive) == (False, [(1,)])
+    assert (here, gone) == (True, [(0,)])

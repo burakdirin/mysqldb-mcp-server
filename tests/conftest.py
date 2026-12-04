@@ -58,7 +58,9 @@ def users() -> Generator[dict[str, Config], None, None]:
         # The grants the README recommends.
         cursor.execute(f"GRANT SELECT, SHOW VIEW ON {SCHEMA}.* TO '{reader}'@'%'")
         yield {
-            "reader": replace(ADMIN, user=reader, password=password, database=SCHEMA),
+            "reader": replace(
+                ADMIN, user=reader, password=password, database=SCHEMA, allow_write=False
+            ),
             "admin": replace(ADMIN, database=SCHEMA),
         }
     finally:

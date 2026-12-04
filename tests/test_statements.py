@@ -9,6 +9,7 @@ from mysqldb_mcp_server.statements import (
     EXECUTABLE_COMMENT,
     FILE_OUTPUT,
     NOT_A_READ,
+    WRITE,
     read_only_violation,
 )
 
@@ -76,7 +77,20 @@ def test_reading_statements_are_accepted(sql: str) -> None:
     ],
 )
 def test_other_statements_are_refused(sql: str) -> None:
-    assert read_only_violation(sql) == NOT_A_READ
+    reason = read_only_violation(sql)
+
+    assert reason is not None
+    assert reason.startswith(NOT_A_READ)
+
+
+@pytest.mark.parametrize("sql", ["DELETE FROM t", "set global x = 1", "/* x */ CALL p()"])
+def test_writes_are_pointed_to_mysql_execute(sql: str) -> None:
+    assert read_only_violation(sql) == WRITE
+
+
+@pytest.mark.parametrize("sql", ["SELEC 1", "SHOWW TABLES", "HELP 'x'"])
+def test_unknown_statements_are_not_pointed_to_writes(sql: str) -> None:
+    assert read_only_violation(sql) == f"{NOT_A_READ} Check the start of the statement."
 
 
 @pytest.mark.parametrize(

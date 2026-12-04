@@ -58,6 +58,10 @@ def test_a_ca_without_a_mode_means_verify_ca(tmp_path: Path) -> None:
         ({**REQUIRED, "MYSQL_PORT": "9" * 5000}, "MYSQL_PORT must be a whole number"),
         ({**REQUIRED, "MYSQL_PORT": "\u0663\u0663\u0660\u0666"}, "MYSQL_PORT must be a whole"),
         ({**REQUIRED, "MYSQL_SSL_CA": "/no/such/ca.pem"}, "MYSQL_SSL_CA must name a CA"),
+        (
+            {**REQUIRED, "MYSQL_SSL_CA": __file__, "MYSQL_SSL_MODE": "REQUIRED"},
+            "MYSQL_SSL_MODE must be VERIFY_CA or VERIFY_IDENTITY with it, got REQUIRED",
+        ),
         ({**REQUIRED, "MYSQL_ALLOW_WRITE": "maybe"}, "MYSQL_ALLOW_WRITE must be true or false"),
         ({**REQUIRED, "MYSQL_ALLOW_WRITE": "enabled"}, "MYSQL_ALLOW_WRITE must be true or false"),
         ({**REQUIRED, "MYSQL_SSL_MODE": "VERIFY"}, "MYSQL_SSL_MODE must be one of"),

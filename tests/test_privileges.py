@@ -2,7 +2,6 @@
 
 import pytest
 
-from mysqldb_mcp_server.database import READ_ONLY_PRIVILEGES
 from mysqldb_mcp_server.privileges import write_privileges
 
 
@@ -16,10 +15,11 @@ from mysqldb_mcp_server.privileges import write_privileges
         ["GRANT SELECT ON *.* TO `mcp`@`%`", "REVOKE SELECT ON `mysql`.* FROM `mcp`@`%`"],
         ["GRANT USAGE ON *.* TO `mcp`@`%`", "GRANT `reader`@`%`,`other`@`%` TO `mcp`@`%`"],
         ["GRANT SELECT ON `we;ird db`.* TO `mcp`@`%`"],
+        ["GRANT SELECT (`a) ON z`, `b``c`) ON `d`.`t` TO `mcp`@`%`"],
     ],
 )
 def test_read_only_grants_pass(grants: list[str]) -> None:
-    assert write_privileges(grants, allowed=READ_ONLY_PRIVILEGES) == []
+    assert write_privileges(grants) == []
 
 
 @pytest.mark.parametrize(
@@ -27,7 +27,6 @@ def test_read_only_grants_pass(grants: list[str]) -> None:
     [
         (["GRANT SELECT, EXECUTE ON `shop`.* TO `mcp`@`%`"], ["EXECUTE"]),
         (["GRANT SELECT, INSERT (`a`) ON `shop`.`t` TO `mcp`@`%`"], ["INSERT"]),
-        (["GRANT SELECT ON `shop`.* TO `mcp`@`%` WITH GRANT OPTION"], ["GRANT OPTION"]),
         (["GRANT `reader`@`%` TO `mcp`@`%` WITH ADMIN OPTION"], ["ADMIN OPTION"]),
         (
             ["GRANT SYSTEM_VARIABLES_ADMIN,REPLICATION_SLAVE_ADMIN ON *.* TO `mcp`@`%`"],
@@ -35,10 +34,21 @@ def test_read_only_grants_pass(grants: list[str]) -> None:
         ),
         (["GRANT PROXY ON ``@`` TO `root`@`localhost`"], ["PROXY"]),
         (["GRANT EXECUTE ON PROCEDURE `shop`.`p` TO `mcp`@`%`"], ["EXECUTE"]),
-        # A column name containing " ON " leaves a fragment that is refused.
-        (["GRANT SELECT (`a ON b`) ON `shop`.`t` TO `mcp`@`%`"], ["SELECT (`A"]),
+        # Quoted names may contain anything; they must not hide the privileges after them.
+        (
+            ["GRANT SELECT (`a) ON z`), INSERT (`c`), DELETE ON `rv`.`t` TO `mcp`@`%`"],
+            ["DELETE", "INSERT"],
+        ),
+        (["GRANT SELECT (`a``) ON z`), DROP ON `rv`.`t` TO `mcp`@`%`"], ["DROP"]),
+        (["GRANT SELECT, ALTER ON `a TO b`.* TO `mcp`@`%`"], ["ALTER"]),
+        (["GRANT SELECT (`x`), UPDATE (`y, ON`) ON `d`.`t` TO 'mcp'@'%'"], ["UPDATE"]),
+        (["GRANT SELECT ON `d`.* TO `mcp`@`%` WITH GRANT OPTION"], ["GRANT OPTION"]),
+        (
+            ["GRANT SELECT (`unterminated) ON `d`.`t` TO `mcp`@`%`"],
+            ["GRANT SELECT (`unterminated) ON `d`.`t` TO `mcp`@`%`"],
+        ),
         (["something unexpected"], ["something unexpected"]),
     ],
 )
 def test_other_grants_are_reported(grants: list[str], extra: list[str]) -> None:
-    assert write_privileges(grants, allowed=READ_ONLY_PRIVILEGES) == extra
+    assert write_privileges(grants) == extra

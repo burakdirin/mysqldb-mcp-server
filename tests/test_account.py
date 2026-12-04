@@ -5,10 +5,10 @@ from collections.abc import Generator
 from dataclasses import replace
 
 import pytest
-from support import ADMIN, SCHEMA, admin_connection, admin_rows
+from support import ADMIN, SCHEMA, admin_connection, admin_rows, connect, data, error_text, query
 
 from mysqldb_mcp_server.config import Config
-from mysqldb_mcp_server.database import AccountError, check_read_only_account
+from mysqldb_mcp_server.privileges import AccountError, check_read_only_account
 
 # Grants per account, run by the admin with {user} and {role} filled in. Each account also
 # gets its own role, which only some of them use.
@@ -104,3 +104,41 @@ def test_partial_revokes_are_accepted(users: dict[str, Config]) -> None:
 def test_unknown_privileges_are_refused() -> None:
     with pytest.raises(AccountError, match="Could not check the privileges"):
         check_read_only_account(replace(ADMIN, port=1))
+
+
+@pytest.fixture
+def changing_account(users: dict[str, Config]) -> Generator[tuple[Config, str, str], None, None]:
+    """A read-only account with a role it does not use yet, to change between calls."""
+    suffix = secrets.token_hex(4)
+    user, role = f"'mcp_test_c_{suffix}'@'%'", f"'mcp_test_cr_{suffix}'"
+    password = secrets.token_hex(16)
+    try:
+        admin_rows(f"CREATE USER {user} IDENTIFIED BY '{password}'")
+        admin_rows(f"CREATE ROLE {role}")
+        admin_rows(f"GRANT SELECT ON {SCHEMA}.* TO {user}")
+        admin_rows(f"GRANT EXECUTE ON {SCHEMA}.* TO {role}")
+        admin_rows(f"GRANT {role} TO {user}")
+        config = replace(users["reader"], user=f"mcp_test_c_{suffix}", password=password)
+        yield config, user, role
+    finally:
+        admin_rows(f"DROP USER IF EXISTS {user}")
+        admin_rows(f"DROP ROLE IF EXISTS {role}")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "change", ["SET DEFAULT ROLE {role} TO {user}", "GRANT INSERT ON *.* TO {user}"]
+)
+async def test_every_call_checks_the_privileges_again(
+    changing_account: tuple[Config, str, str], change: str
+) -> None:
+    config, user, role = changing_account
+    check_read_only_account(config)
+    async with connect(config) as client:
+        before = data(await query(client, "SELECT COUNT(*) FROM items"))
+        admin_rows(change.format(user=user, role=role))
+        after = error_text(await query(client, "SELECT COUNT(*) FROM items"))
+
+    assert before["rows"] == [[3]]
+    assert "The MySQL account has privileges beyond reading" in after
+    assert "mysql_query does not run" in after
