@@ -11,7 +11,7 @@ import re
 from mysql.connector.errors import Error as MySQLError
 
 from .config import Config
-from .connection import Connection, connect, describe
+from .connection import ConnectGate, Connection, connect, describe
 
 READ_ONLY_PRIVILEGES = frozenset({"USAGE", "SELECT", "SHOW VIEW", "SHOW DATABASES", "PROCESS"})
 # How many offending privileges an error names.
@@ -35,7 +35,7 @@ def check_read_only_account(config: Config) -> None:
     """Refuse to start when the account may do more than read."""
     address = f"{config.host}:{config.port}"
     try:
-        connection = connect(config)
+        connection = connect(config, ConnectGate())
     except (MySQLError, OSError) as exc:
         raise AccountError(f"Cannot connect to MySQL at {address}: {describe(exc)}") from exc
     try:

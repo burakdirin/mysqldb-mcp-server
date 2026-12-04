@@ -4,16 +4,21 @@ import json
 import logging
 import os
 import sys
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from importlib.metadata import version
 from typing import Annotated
 
+import anyio
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
 
 from .config import Config, ConfigError
-from .database import MAX_RESULT_BYTES, Database, ExecuteResult, QueryResult
+from .database import Database
 from .privileges import AccountError, check_read_only_account
+from .results import MAX_RESULT_BYTES, ExecuteResult, QueryResult
 
 INSTRUCTIONS = (
     "Tables can be large, so look at the schema first, then prefer aggregations, filters on "
@@ -83,13 +88,19 @@ seconds. The result has `rows_affected` (for a CALL, that of the procedure's las
 statement), `last_insert_id` and MySQL's `warnings`."""
 
 
-def build_server(config: Config) -> MCPServer:
-    database = Database(config)
+def build_server(config: Config) -> MCPServer[Database]:
+    @asynccontextmanager
+    async def lifespan(_: MCPServer[Database]) -> AsyncGenerator[Database, None]:
+        # On shutdown, waits for statements still being stopped (each at most STOP_SECONDS).
+        async with anyio.create_task_group() as tasks:
+            yield Database(config, tasks)
+
     mcp = MCPServer(
         "mysql",
         title="MySQL",
         instructions=INSTRUCTIONS,
         version=version("mysqldb-mcp-server"),
+        lifespan=lifespan,
         # The tool list never changes, so there is nothing to subscribe to.
         subscriptions=False,
     )
@@ -101,8 +112,10 @@ def build_server(config: Config) -> MCPServer:
         # can still change the server's state.
         annotations=ToolAnnotations(read_only_hint=not config.allow_write, open_world_hint=False),
     )
-    async def mysql_query(sql: Sql) -> Annotated[CallToolResult, QueryResult]:
-        return _structured(await database.query(sql))
+    async def mysql_query(
+        sql: Sql, ctx: Context[Database]
+    ) -> Annotated[CallToolResult, QueryResult]:
+        return _structured(await ctx.request_context.lifespan_context.query(sql))
 
     if config.allow_write:
 
@@ -116,8 +129,10 @@ def build_server(config: Config) -> MCPServer:
                 open_world_hint=False,
             ),
         )
-        async def mysql_execute(sql: Sql) -> Annotated[CallToolResult, ExecuteResult]:
-            return _structured(await database.execute(sql))
+        async def mysql_execute(
+            sql: Sql, ctx: Context[Database]
+        ) -> Annotated[CallToolResult, ExecuteResult]:
+            return _structured(await ctx.request_context.lifespan_context.execute(sql))
 
     return mcp
 
