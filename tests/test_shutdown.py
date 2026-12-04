@@ -185,3 +185,31 @@ def test_killing_a_session_is_bounded_against_a_trickling_server() -> None:
 
     assert reason == "MySQL did not respond"
     assert elapsed < KILL_SECONDS + 1
+
+
+def test_a_failure_of_the_mcp_server_ends_the_process_with_its_traceback(
+    users: dict[str, Config],
+) -> None:
+    """The signal handling must not keep the process alive when serving fails."""
+    script = (
+        "import anyio\n"
+        "from mcp.server import MCPServer\n"
+        "from mysqldb_mcp_server import main\n"
+        "async def fail(self):\n"
+        "    await anyio.sleep(0.5)\n"
+        "    raise RuntimeError('serving failed')\n"
+        "MCPServer.run_stdio_async = fail\n"
+        "main()\n"
+    )
+    started = subprocess.run(  # noqa: S603 - this interpreter, running the server under test
+        [sys.executable, "-c", script],
+        env=server_env(users["reader"]),
+        stdin=subprocess.PIPE,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+
+    assert started.returncode == 1
+    assert "RuntimeError: serving failed" in started.stderr

@@ -286,6 +286,22 @@ async def test_calls_beyond_the_concurrency_limit_wait_for_a_slot(
     assert [data(r)["rows"] for r in results] == [[[0]]] * calls
 
 
+async def test_quick_calls_beyond_the_concurrency_limit_are_not_turned_away(
+    users: dict[str, Config],
+) -> None:
+    async with connect(users["reader"], query_timeout=1) as client:
+        results: list[CallToolResult] = []
+
+        async def run() -> None:
+            results.append(await query(client, "SELECT 1 AS one"))
+
+        async with anyio.create_task_group() as group:
+            for _ in range(200):
+                group.start_soon(run)
+
+    assert [error_text(r) for r in results if r.is_error] == []
+
+
 async def test_no_call_takes_longer_than_its_timeout_while_the_server_is_busy(
     users: dict[str, Config],
 ) -> None:
