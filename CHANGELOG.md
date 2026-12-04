@@ -11,7 +11,8 @@ A rewrite. Nothing is backward compatible with 0.1.x.
 
 ### Changed (breaking)
 - **Read-only by default.** Writes and DDL need `MYSQL_ALLOW_WRITE=true`; `MYSQL_READONLY` is
-  gone.
+  gone. Without it, the server refuses to start unless the MySQL account may only read
+  (`SELECT`, `SHOW VIEW`, `SHOW DATABASES`, `PROCESS`).
 - **New tools.** `execute_query` and `connect_database` are replaced by `mysql_query` (only
   reading statements, run in a read-only transaction) and `mysql_execute` (only registered when
   writing is allowed, autocommit). Each call takes one statement on its own connection;
@@ -31,7 +32,7 @@ A rewrite. Nothing is backward compatible with 0.1.x.
 
 ### Added
 - Every call is bounded by `MYSQL_QUERY_TIMEOUT`; a statement still running then is stopped on
-  the server with `KILL QUERY`.
+  the server by killing its connection. The server reads at most 4 MB from MySQL per call.
 - A multi-stage Docker image that runs as a non-root user.
 
 ### Fixed
