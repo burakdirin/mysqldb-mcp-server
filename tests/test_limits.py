@@ -91,11 +91,10 @@ async def test_statements_being_stopped_count_toward_the_concurrency_limit(
 
     def watch() -> None:
         nonlocal most
-        sql = "SELECT COUNT(*) FROM performance_schema.processlist WHERE user = %s"
+        # The calls' own statements, not those of the connections that stop them.
+        sql = "SELECT COUNT(*) FROM performance_schema.processlist WHERE user = %s AND info = %s"
         while not done.is_set():
-            # Statements other than the KILLs that stop them.
-            statements = sql + " AND command = 'Query' AND info NOT LIKE 'KILL %%'"
-            most = max(most, admin_rows(statements, (reader.user,))[0][0])
+            most = max(most, admin_rows(sql, (reader.user, HEAVY_TAIL))[0][0])
             time.sleep(0.05)
 
     watcher = threading.Thread(target=watch)
@@ -289,17 +288,33 @@ async def test_calls_beyond_the_concurrency_limit_wait_for_a_slot(
 async def test_quick_calls_beyond_the_concurrency_limit_are_not_turned_away(
     users: dict[str, Config],
 ) -> None:
-    async with connect(users["reader"], query_timeout=1) as client:
-        results: list[CallToolResult] = []
+    """A call that waited most of its limit for a slot still runs if it has time left.
+
+    The quick calls wait about 4 of their 5 seconds, leaving them less than a quarter but
+    plenty of time to run.
+    """
+    async with connect(users["reader"], query_timeout=5) as client:
+        slept: list[CallToolResult] = []
+        quick: list[tuple[CallToolResult, float]] = []
+
+        async def hold() -> None:
+            slept.append(await query(client, "SELECT SLEEP(4) AS slept"))
 
         async def run() -> None:
-            results.append(await query(client, "SELECT 1 AS one"))
+            start = anyio.current_time()
+            result = await query(client, "SELECT 1 AS one")
+            quick.append((result, anyio.current_time() - start))
 
         async with anyio.create_task_group() as group:
-            for _ in range(200):
+            for _ in range(CONCURRENT_CALLS):
+                group.start_soon(hold)
+            await anyio.sleep(0.1)  # The sleeps take every slot first.
+            for _ in range(CONCURRENT_CALLS):
                 group.start_soon(run)
 
-    assert [error_text(r) for r in results if r.is_error] == []
+    assert [data(r)["rows"] for r in slept] == [[[0]]] * CONCURRENT_CALLS
+    assert [data(r)["rows"] for r, _ in quick] == [[[1]]] * CONCURRENT_CALLS
+    assert min(elapsed for _, elapsed in quick) > 3.75
 
 
 async def test_no_call_takes_longer_than_its_timeout_while_the_server_is_busy(
