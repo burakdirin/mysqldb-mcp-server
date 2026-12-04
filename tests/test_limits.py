@@ -99,7 +99,9 @@ async def test_statements_being_stopped_count_toward_the_concurrency_limit(
         nonlocal most
         sql = "SELECT COUNT(*) FROM performance_schema.processlist WHERE user = %s"
         while not done.is_set():
-            most = max(most, admin_rows(sql + " AND command = 'Query'", (reader.user,))[0][0])
+            # Statements other than the KILLs that stop them.
+            statements = sql + " AND command = 'Query' AND info NOT LIKE 'KILL %%'"
+            most = max(most, admin_rows(statements, (reader.user,))[0][0])
             time.sleep(0.05)
 
     watcher = threading.Thread(target=watch)
