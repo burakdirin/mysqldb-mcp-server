@@ -15,6 +15,10 @@ from mysqldb_mcp_server.privileges import write_privileges
         ["GRANT SELECT ON *.* TO `mcp`@`%`", "REVOKE SELECT ON `mysql`.* FROM `mcp`@`%`"],
         ["GRANT USAGE ON *.* TO `mcp`@`%`", "GRANT `reader`@`%`,`other`@`%` TO `mcp`@`%`"],
         ["GRANT SELECT ON `we;ird db`.* TO `mcp`@`%`"],
+        # Under ANSI_QUOTES, SHOW GRANTS quotes names with double quotes.
+        ['GRANT SELECT, SHOW VIEW ON "shop".* TO "mcp"@"%"'],
+        ['GRANT SELECT ("a) ON z", "b""c") ON "d"."t" TO "mcp"@"%"'],
+        ['GRANT "reader"@"%" TO "mcp"@"%"'],
         ["GRANT SELECT (`a) ON z`, `b``c`) ON `d`.`t` TO `mcp`@`%`"],
     ],
 )
@@ -41,6 +45,7 @@ def test_read_only_grants_pass(grants: list[str]) -> None:
         ),
         (["GRANT SELECT (`a``) ON z`), DROP ON `rv`.`t` TO `mcp`@`%`"], ["DROP"]),
         (["GRANT SELECT, ALTER ON `a TO b`.* TO `mcp`@`%`"], ["ALTER"]),
+        (['GRANT SELECT ("a) ON z"), DELETE ON "d"."t" TO "mcp"@"%"'], ["DELETE"]),
         (["GRANT SELECT (`x`), UPDATE (`y, ON`) ON `d`.`t` TO 'mcp'@'%'"], ["UPDATE"]),
         (["GRANT SELECT ON `d`.* TO `mcp`@`%` WITH GRANT OPTION"], ["GRANT OPTION"]),
         (

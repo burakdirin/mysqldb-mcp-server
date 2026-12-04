@@ -8,7 +8,11 @@ import pytest
 from support import ADMIN, SCHEMA, admin_connection, admin_rows, connect, data, error_text, query
 
 from mysqldb_mcp_server.config import Config
-from mysqldb_mcp_server.privileges import AccountError, check_read_only_account
+from mysqldb_mcp_server.privileges import (
+    AccountError,
+    check_read_only_account,
+    write_privileges,
+)
 
 # Grants per account, run by the admin with {user} and {role} filled in. Each account also
 # gets its own role, which only some of them use.
@@ -101,9 +105,30 @@ def test_partial_revokes_are_accepted(users: dict[str, Config]) -> None:
         admin_rows(f"DROP USER IF EXISTS '{user}'@'%'")
 
 
-def test_unknown_privileges_are_refused() -> None:
-    with pytest.raises(AccountError, match="Could not check the privileges"):
+def test_an_unreachable_server_is_reported_as_such() -> None:
+    with pytest.raises(AccountError, match=f"Cannot connect to MySQL at {ADMIN.host}:1: "):
         check_read_only_account(replace(ADMIN, port=1))
+
+
+def test_a_certificate_failure_is_reported_as_a_connection_failure() -> None:
+    # Without MySQL's CA, its certificate cannot be verified.
+    with pytest.raises(AccountError, match=r"Cannot connect to MySQL at .*certificate verify"):
+        check_read_only_account(replace(ADMIN, ssl_mode="VERIFY_CA"))
+
+
+def test_grants_quoted_under_ansi_quotes_are_read(users: dict[str, Config]) -> None:
+    """With ANSI_QUOTES in the server's sql_mode, SHOW GRANTS quotes names with "."""
+    connection = admin_connection()
+    try:
+        cursor = connection.cursor()
+        cursor.execute("SET SESSION sql_mode = 'ANSI_QUOTES'")
+        cursor.execute(f"SHOW GRANTS FOR '{users['reader'].user}'@'%'")
+        grants = [str(row[0]) for row in cursor.fetchall()]
+    finally:
+        connection.close()
+
+    assert any('"' in line for line in grants)
+    assert write_privileges(grants) == []
 
 
 @pytest.fixture

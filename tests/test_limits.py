@@ -14,6 +14,8 @@ from dataclasses import replace
 import anyio
 import pytest
 from mcp.types import CallToolResult
+from mysql.connector.connection import MySQLConnection
+from mysql.connector.errors import Error as MySQLError
 from support import (
     ADMIN,
     BIG_ROWS,
@@ -30,9 +32,17 @@ from support import (
 from mysqldb_mcp_server.config import Config
 from mysqldb_mcp_server.connection import connect as connect_mysql
 from mysqldb_mcp_server.connection import kill
-from mysqldb_mcp_server.database import CONCURRENT_CALLS, MAX_RESULT_BYTES, READ_LIMIT
+from mysqldb_mcp_server.database import (
+    CONCURRENT_CALLS,
+    EXECUTE_ROW_LIMIT,
+    MAX_RESULT_BYTES,
+    QUERY_READ_LIMIT,
+    STOP_SECONDS,
+)
 
 pytestmark = pytest.mark.anyio
+
+TLS_STRESS_CALLS = int(os.environ.get("MYSQL_TEST_TLS_STRESS_CALLS", "320"))
 
 
 @pytest.mark.parametrize("user", USERS)
@@ -148,7 +158,30 @@ async def test_wide_rows_are_not_read_into_memory(users: dict[str, Config]) -> N
         tracemalloc.stop()
 
     assert "The first row is larger than the 24 KB result limit" in error_text(result)
-    assert peak < 3 * READ_LIMIT
+    assert peak < 4 * QUERY_READ_LIMIT
+
+
+async def test_concurrent_wide_rows_stay_within_the_read_limit(users: dict[str, Config]) -> None:
+    """Calls that refuse a wide row hold only their read limit, even all at once.
+
+    Reading the 4 MB row each call is offered would take over 200 MB here.
+    """
+    async with connect(users["reader"]) as client:
+        messages: list[str] = []
+
+        async def run() -> None:
+            result = await query(client, "SELECT REPEAT('x', 4 * 1024 * 1024) AS x")
+            messages.append(error_text(result))
+
+        tracemalloc.start()
+        async with anyio.create_task_group() as group:
+            for _ in range(CONCURRENT_CALLS * 2):
+                group.start_soon(run)
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+    assert all("The first row is larger" in message for message in messages)
+    assert peak < CONCURRENT_CALLS * 4 * QUERY_READ_LIMIT
 
 
 async def test_execute_refuses_to_read_a_wide_row(users: dict[str, Config]) -> None:
@@ -158,10 +191,10 @@ async def test_execute_refuses_to_read_a_wide_row(users: dict[str, Config]) -> N
         _, peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
 
-    assert "returned a row larger than 4 MiB, which mysql_execute does not read" in error_text(
+    assert "returned a row larger than 1 MiB, which mysql_execute does not read" in error_text(
         result
     )
-    assert peak < 3 * READ_LIMIT
+    assert peak < 4 * EXECUTE_ROW_LIMIT
 
 
 async def test_column_names_count_toward_the_size_cap(users: dict[str, Config]) -> None:
@@ -217,7 +250,8 @@ async def test_no_call_takes_longer_than_its_timeout_while_the_server_is_busy(
     assert outcomes.count("ran") == CONCURRENT_CALLS
     assert len(set(outcomes)) > 1
     assert set(outcomes) - {"ran"} <= {"busy", "waited"}
-    assert max(durations) < 3.5
+    # A call stopped at its deadline also waits a moment before its session is killed.
+    assert max(durations) < 4.5
     assert running_statements(users["reader"].user) == 0
 
 
@@ -316,7 +350,8 @@ async def test_server_that_stops_responding_is_reported_and_let_go(
         admin_rows(f"KILL {thread_id}")
 
     assert "MySQL did not respond to the request to stop it, so it may still be running" in message
-    assert elapsed < 10
+    # The timeout, then at most STOP_SECONDS to try stopping the statement.
+    assert elapsed < 2 + STOP_SECONDS + 0.5
     assert all_closed
 
 
@@ -362,3 +397,124 @@ def test_kill_only_acts_on_the_server_the_session_is_on(users: dict[str, Config]
 
     assert (elsewhere, alive) == (False, [(1,)])
     assert (here, gone) == (True, [(0,)])
+
+
+@pytest.mark.parametrize(
+    ("sql", "query_timeout", "calls", "expected"),
+    [
+        # Rows too large to read: the call stops reading while MySQL is still sending.
+        ("SELECT REPEAT('x', 5 * 1024 * 1024) AS x", 300, TLS_STRESS_CALLS, "The first row"),
+        # Rows streaming slowly past the deadline: the call stops the statement.
+        (
+            "SELECT id, REPEAT('x', 100) AS x, SLEEP(0.05) FROM big LIMIT 200",
+            2,
+            3 * CONCURRENT_CALLS,
+            "limit",
+        ),
+    ],
+)
+async def test_stopping_reads_over_tls_leaves_other_connections_intact(
+    users: dict[str, Config], sql: str, query_timeout: int, calls: int, expected: str
+) -> None:
+    """Stopping statements must not corrupt other clients' TLS connections.
+
+    Killing a session while MySQL is blocked writing TLS data to it can make MySQL write that
+    data into other, newly opened connections, so a session is only killed after its socket
+    was closed. MYSQL_TEST_TLS_STRESS_CALLS raises the number of calls for a longer run.
+    """
+    reader = users["reader"]
+    stop = threading.Event()
+    failures: list[str] = []
+    opened = 0
+
+    def other_client() -> None:
+        nonlocal opened
+        while not stop.is_set():
+            try:
+                connection = MySQLConnection(
+                    host=reader.host, port=reader.port, user=reader.user, password=reader.password
+                )
+                connection.cmd_query("SELECT 1")
+                connection.get_rows()
+                connection.close()
+                opened += 1
+            except (MySQLError, OSError) as exc:
+                failures.append(str(exc))
+
+    thread = threading.Thread(target=other_client)
+    thread.start()
+    try:
+        async with connect(reader, query_timeout=query_timeout) as client:
+            messages: list[str] = []
+
+            async def run() -> None:
+                messages.append(error_text(await query(client, sql)))
+
+            async with anyio.create_task_group() as group:
+                for _ in range(calls):
+                    group.start_soon(run)
+    finally:
+        stop.set()
+        thread.join()
+
+    # Calls that queued behind others may run out of time before they run.
+    allowed = (expected, "The server is busy", "for other calls to finish")
+    unexpected = [m for m in messages if not any(part in m for part in allowed)]
+    assert (unexpected, failures) == ([], [])
+    assert opened > 0
+    assert running_statements(reader.user) == 0
+
+
+def handshake_without_tls() -> bytes:
+    """A MySQL server greeting that does not offer TLS, as a stripping attacker would send."""
+    # CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION and CLIENT_PLUGIN_AUTH, but not CLIENT_SSL.
+    capabilities = 0x0200 | 0x8000 | 0x80000
+    scramble = b"abcdefghijklmnopqrst"
+    payload = (
+        b"\x0a8.4.0-fake\x00"
+        + (1).to_bytes(4, "little")
+        + scramble[:8]
+        + b"\x00"
+        + (capabilities & 0xFFFF).to_bytes(2, "little")
+        + b"\xff"
+        + (2).to_bytes(2, "little")
+        + (capabilities >> 16).to_bytes(2, "little")
+        + bytes([len(scramble) + 1])
+        + bytes(10)
+        + scramble[8:]
+        + b"\x00mysql_native_password\x00"
+    )
+    return len(payload).to_bytes(3, "little") + b"\x00" + payload
+
+
+@pytest.mark.parametrize(
+    ("ssl_mode", "sends_credentials"), [("REQUIRED", False), ("PREFERRED", True)]
+)
+async def test_required_refuses_a_server_without_tls_before_authenticating(
+    ssl_mode: str, sends_credentials: bool
+) -> None:
+    listener = socket.create_server(("127.0.0.1", 0))
+    received: list[bytes] = []
+
+    def serve() -> None:
+        client, _ = listener.accept()
+        with client:
+            client.sendall(handshake_without_tls())
+            client.settimeout(2)
+            with contextlib.suppress(OSError):
+                while chunk := client.recv(4096):
+                    received.append(chunk)
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    config = replace(ADMIN, port=listener.getsockname()[1], ssl_mode=ssl_mode, query_timeout=3)
+    try:
+        async with connect(config) as client:
+            message = error_text(await query(client, "SELECT 1"))
+    finally:
+        thread.join()
+        listener.close()
+
+    assert bool(received) is sends_credentials
+    if not sends_credentials:
+        assert "The server does not offer TLS, which REQUIRED needs." in message
