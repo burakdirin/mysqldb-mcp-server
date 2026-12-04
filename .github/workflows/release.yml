@@ -8,7 +8,11 @@ permissions:
   contents: read
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: ci
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -22,6 +26,8 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           test "$(uv version --short)" = "$version"
           jq -e --arg v "$version" '.version == $v and all(.packages[]; .version == $v)' server.json
+      - name: Check that the CHANGELOG entry for this version is dated
+        run: grep -Eq "^## \[${GITHUB_REF_NAME#v}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md
       - run: uv build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

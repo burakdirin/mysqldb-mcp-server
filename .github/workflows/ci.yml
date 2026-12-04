@@ -4,6 +4,8 @@ on:
   push:
     branches: [master]
   pull_request:
+  # The release workflow runs these checks before it publishes.
+  workflow_call:
 
 permissions:
   contents: read
@@ -72,7 +74,7 @@ jobs:
         run: |
           uv build
           export MYSQL_MCP_COMMAND="uvx --no-cache --from ./dist/mysqldb_mcp_server-$(uv version --short)-py3-none-any.whl mysqldb-mcp-server"
-          uv run pytest -k stdio
+          uv run pytest -k "stdio or refuses_to_start or shutting_down"
       - name: Build the Docker image
         if: matrix.python-version == '3.14' && matrix.mysql-version == '8.4'
         run: docker build -t mysqldb-mcp-server .
@@ -81,6 +83,7 @@ jobs:
         env:
           MYSQL_MCP_COMMAND: >-
             docker run -i --rm --network host
-            -e MYSQL_HOST -e MYSQL_PORT -e MYSQL_USER -e MYSQL_PASSWORD
+            -e MYSQL_HOST -e MYSQL_PORT -e MYSQL_USER -e MYSQL_PASSWORD -e MYSQL_DATABASE
+            -e MYSQL_ALLOW_WRITE -e MYSQL_MAX_ROWS
             mysqldb-mcp-server
-        run: uv run pytest -k stdio
+        run: uv run pytest -k "stdio or refuses_to_start or shutting_down"
