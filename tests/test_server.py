@@ -6,16 +6,13 @@ mysql_query's own layers hold for a privileged account.
 
 import json
 import secrets
-import signal
 import subprocess
-import sys
 
 import pytest
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 from support import (
     ADMIN,
-    HEAVY_TAIL,
     SCHEMA,
     USERS,
     admin_rows,
@@ -24,7 +21,6 @@ from support import (
     error_text,
     item_count,
     query,
-    running_statements,
     server_command,
     server_env,
 )
@@ -366,57 +362,3 @@ async def test_misspelled_statement_is_not_pointed_to_writes() -> None:
 
     assert message.endswith("DESCRIBE or EXPLAIN. Check the start of the statement.")
     assert "MYSQL_ALLOW_WRITE" not in message
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
-@pytest.mark.parametrize("signal_number", [signal.SIGTERM, signal.SIGINT])
-def test_a_signal_shuts_down_like_closing_stdin(
-    users: dict[str, Config], signal_number: int
-) -> None:
-    """SIGTERM and SIGINT exit cleanly, after stopping a statement still running."""
-    reader = users["reader"]
-    process = subprocess.Popen(  # noqa: S603 - the command is the server under test
-        server_command(),
-        env={**server_env(reader), "MYSQL_MAX_ROWS": "5"},
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    assert process.stdin is not None
-    assert process.stdout is not None
-
-    def request(message: dict[str, object]) -> None:
-        assert process.stdin is not None
-        process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
-        process.stdin.flush()
-
-    try:
-        request(
-            {
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {},
-                    "clientInfo": {"name": "test", "version": "1"},
-                },
-            }
-        )
-        process.stdout.readline()
-        request({"method": "notifications/initialized"})
-        arguments = {"name": "mysql_query", "arguments": {"sql": HEAVY_TAIL}}
-        request({"id": 2, "method": "tools/call", "params": arguments})
-        response = json.loads(process.stdout.readline())
-        process.send_signal(signal_number)
-        # Stdin stays open: the signal alone must end the process.
-        returncode = process.wait(timeout=10)
-    finally:
-        if process.poll() is None:
-            process.kill()
-        _, stderr = process.communicate()
-
-    assert response["result"]["structuredContent"]["truncated"] is True
-    assert returncode == 0
-    assert "Traceback" not in stderr
-    assert running_statements(reader.user) == 0

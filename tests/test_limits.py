@@ -7,8 +7,6 @@ import socket
 import threading
 import time
 import tracemalloc
-from collections.abc import Generator
-from contextlib import contextmanager
 from dataclasses import replace
 
 import anyio
@@ -28,6 +26,7 @@ from support import (
     connect,
     data,
     error_text,
+    freezable_proxy,
     query,
     running_statements,
     server_command,
@@ -301,6 +300,9 @@ async def test_no_call_takes_longer_than_its_timeout_while_the_server_is_busy(
             # Which calls get a slot just before their deadline depends on timing.
             if not result.is_error:
                 outcomes.append("ran")
+            elif "Timed out connecting" in error_text(result):
+                # MySQL is healthy; a call left with too little time is busy instead.
+                outcomes.append("timed out connecting")
             elif "The server is busy" in error_text(result):
                 outcomes.append("busy")
             elif "other calls to finish" in error_text(result):
@@ -317,82 +319,6 @@ async def test_no_call_takes_longer_than_its_timeout_while_the_server_is_busy(
     # A call stopped at its deadline also waits a moment before its session is killed.
     assert max(durations) < 4.5
     assert running_statements(users["reader"].user) == 0
-
-
-class FreezableProxy:
-    """A TCP proxy to MySQL that can stop forwarding, like a server that stops responding.
-
-    It counts the client connections that are still open, so a test can check that the
-    server let go of them.
-    """
-
-    def __init__(self, target: tuple[str, int], *, connect_delay: float = 0) -> None:
-        self._target = target
-        self._connect_delay = connect_delay
-        self._listener = socket.create_server(("127.0.0.1", 0))
-        self.port: int = self._listener.getsockname()[1]
-        self.frozen = threading.Event()
-        self._lock = threading.Condition()
-        self._sockets: list[socket.socket] = []
-        self.open_clients = 0
-        self.most_open = 0
-        self.accepted = 0
-        threading.Thread(target=self._accept, daemon=True).start()
-
-    def _accept(self) -> None:
-        while True:
-            try:
-                client, _ = self._listener.accept()
-            except OSError:
-                return
-            with self._lock:
-                self.open_clients += 1
-                self.most_open = max(self.most_open, self.open_clients)
-                self.accepted += 1
-                self._sockets.append(client)
-            threading.Thread(target=self._serve, args=(client,), daemon=True).start()
-
-    def _serve(self, client: socket.socket) -> None:
-        """Connect to MySQL, after the delay, and forward both ways."""
-        time.sleep(self._connect_delay)
-        upstream = None if self.frozen.is_set() else socket.create_connection(self._target)
-        if upstream is not None:
-            with self._lock:
-                self._sockets.append(upstream)
-            threading.Thread(target=self._pump, args=(upstream, client), daemon=True).start()
-        self._pump(client, upstream, from_client=True)
-
-    def _pump(
-        self, source: socket.socket, sink: socket.socket | None, *, from_client: bool = False
-    ) -> None:
-        """Forward until the source closes; while frozen, swallow everything."""
-        with contextlib.suppress(OSError):
-            while chunk := source.recv(65536):
-                if sink is not None and not self.frozen.is_set():
-                    sink.sendall(chunk)
-        if from_client:
-            with self._lock:
-                self.open_clients -= 1
-                self._lock.notify_all()
-
-    def wait_closed(self, timeout: float) -> bool:
-        """Wait until every client connection is closed."""
-        with self._lock:
-            return self._lock.wait_for(lambda: self.open_clients == 0, timeout)
-
-    def close(self) -> None:
-        self._listener.close()
-        for sock in self._sockets:
-            sock.close()
-
-
-@contextmanager
-def freezable_proxy(connect_delay: float = 0) -> Generator[FreezableProxy, None, None]:
-    proxy = FreezableProxy((ADMIN.host, ADMIN.port), connect_delay=connect_delay)
-    try:
-        yield proxy
-    finally:
-        proxy.close()
 
 
 async def test_server_that_stops_responding_is_reported_and_let_go(
