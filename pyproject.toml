@@ -16,7 +16,8 @@ classifiers = [
 dependencies = [
     "anyio>=4.5",
     "mcp>=2.3,<3",
-    "mysql-connector-python>=26.10",
+    # The server overrides protected parts of the connector's network layer.
+    "mysql-connector-python>=26.10,<27",
     "pydantic>=2.11",
 ]
 

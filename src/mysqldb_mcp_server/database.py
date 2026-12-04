@@ -1,11 +1,13 @@
-"""MySQL access: one connection per call, a hard deadline, streamed rows and clear errors.
+"""MySQL access: one connection per call, a hard deadline, bounded reads and clear errors.
 
-Connector/Python's pure-Python blocking connection is used, in worker threads: its asyncio
+Connector/Python's pure-Python blocking connection runs in worker threads. Its asyncio
 connection does not check the server's host name under VERIFY_IDENTITY (26.10.0).
 """
 
+import contextlib
 import json
 import logging
+import socket
 import threading
 from collections.abc import Callable, Iterator
 from decimal import Decimal
@@ -18,25 +20,38 @@ from mysql.connector import errorcode
 from mysql.connector.connection import MySQLConnection
 from mysql.connector.constants import ClientFlag, FieldFlag, FieldType
 from mysql.connector.errors import Error as MySQLError
+from mysql.connector.errors import InterfaceError, OperationalError, ReadTimeoutError
+from mysql.connector.network import MySQLSocket, MySQLTCPSocket, NetworkBrokerPlain
 from mysql.connector.types import DescriptionType, ResultType
 from pydantic import BaseModel, Field
 
 from .config import Config
+from .privileges import write_privileges
 from .statements import read_only_violation
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
-# Upper bound on the UTF-8 size of the rows handed back to the model.
+# Upper bound on the UTF-8 size of what mysql_query hands back to the model.
 MAX_RESULT_BYTES = 256_000
-# Seconds the separate connection that stops a statement may take to connect.
+# Longest statement either tool accepts, in characters.
+MAX_SQL_LENGTH = 1_000_000
+# Most bytes a call reads from MySQL: mysql_query in total, mysql_execute per row. The
+# connector holds whole rows in memory, several times over while parsing them.
+READ_LIMIT = 4 * 1024 * 1024
+# Calls that run at once; further calls wait for a free slot before their deadline starts.
+_CONCURRENT_CALLS = 32
+# Seconds the separate connection that stops a statement may take for each step.
 _KILL_TIMEOUT = 5
 # Integers beyond this lose precision in common JSON parsers.
 _MAX_SAFE_INT = 2**53 - 1
-# Error numbers from here on are raised by the client; lower ones are sent by the server.
-_FIRST_CLIENT_ERROR = 2000
 # Collation id MySQL reports for binary strings and non-string types.
 _BINARY = 63
+_PACKET_HEADER_LENGTH = 4
+
+# How many offending privileges the startup error names.
+_PRIVILEGES_SHOWN = 5
+READ_ONLY_PRIVILEGES = {"USAGE", "SELECT", "SHOW VIEW", "SHOW DATABASES", "PROCESS"}
 
 _INTEGERS = {FieldType.TINY, FieldType.SHORT, FieldType.INT24, FieldType.LONG,
              FieldType.LONGLONG, FieldType.YEAR}  # fmt: skip
@@ -95,21 +110,24 @@ class ExecuteResult(BaseModel):
     )
 
 
+class AccountError(Exception):
+    """The MySQL account may change data or the server, or its privileges are unknown."""
+
+
 # Reads the results of a statement. Returns what it read and whether it read everything; if
 # not, the statement may still be running on the server.
-_Reader = Callable[[MySQLConnection, Iterator[ResultType]], tuple[T, bool]]
+_Reader = Callable[["_Connection", Iterator[ResultType]], tuple[T, bool]]
 
 
 class Database:
     def __init__(self, config: Config) -> None:
         self._config = config
+        self._limiters: tuple[anyio.CapacityLimiter, anyio.CapacityLimiter] | None = None
 
     async def query(self, sql: str) -> QueryResult:
         """Run one reading statement in a read-only transaction; return at most max_rows rows."""
-        if reason := read_only_violation(sql):
-            raise ToolError(reason)
-        max_rows = self._config.max_rows
-        return await self._run(sql, partial(_read_rows, max_rows=max_rows), read_only=True)
+        reader = partial(_read_rows, max_rows=self._config.max_rows)
+        return await self._run(sql, reader, read_only=True)
 
     async def execute(self, sql: str) -> ExecuteResult:
         """Run one statement with autocommit, discarding any rows it returns."""
@@ -118,35 +136,165 @@ class Database:
     async def _run(self, sql: str, reader: _Reader[T], *, read_only: bool) -> T:
         """Run one statement in a worker thread, bounded by the query timeout.
 
-        At the deadline, or when the client cancels the call, the thread is abandoned and its
-        connection killed, which also stops the statement on the server.
+        At the deadline, or when the client cancels the call, the thread is abandoned: its
+        socket is cut and its connection killed, which also stops the statement on the server.
         """
-        session = _Session(self._config)
-        address = f"{self._config.host}:{self._config.port}"
-        timeout = self._config.query_timeout
+        if not sql.strip():
+            raise ToolError("The sql argument is empty; send one SQL statement.")
+        if len(sql) > MAX_SQL_LENGTH:
+            raise ToolError(f"The statement is longer than {MAX_SQL_LENGTH:,} characters.")
+        if self._limiters is None:
+            self._limiters = (
+                anyio.CapacityLimiter(_CONCURRENT_CALLS),
+                # Room for the threads that stop statements and for abandoned ones.
+                anyio.CapacityLimiter(3 * _CONCURRENT_CALLS),
+            )
+        slots, threads = self._limiters
+        cfg = self._config
+        address = f"{cfg.host}:{cfg.port}"
+        session = _Session(cfg)
         run = partial(session.run, sql, reader, read_only=read_only)
+        async with slots:
+            try:
+                with anyio.fail_after(cfg.query_timeout):
+                    return await anyio.to_thread.run_sync(
+                        run, abandon_on_cancel=True, limiter=threads
+                    )
+            except TimeoutError:
+                if not session.connected:
+                    raise ToolError(f"Timed out connecting to MySQL at {address}.") from None
+                stopped = await _stop(session, threads)
+                raise ToolError(_timeout_message(cfg.query_timeout, stopped, read_only)) from None
+            except MySQLError as exc:
+                if exc.sqlstate:  # Only errors the server sends carry an SQLSTATE.
+                    message = _first_line(exc.msg or str(exc))
+                    raise ToolError(f"MySQL error {exc.errno}: {message}") from exc
+                raise _connection_error(exc, address, connected=session.connected) from exc
+            # The connector passes some socket and TLS errors through as they are.
+            except OSError as exc:
+                raise _connection_error(exc, address, connected=session.connected) from exc
+            finally:
+                if not session.finished:  # The client cancelled the call.
+                    await _stop(session, threads)
+
+
+async def _stop(session: "_Session", threads: anyio.CapacityLimiter) -> bool:
+    """Stop the session's statement, shielded from cancellation and bounded in time."""
+    with anyio.CancelScope(shield=True), anyio.move_on_after(3 * _KILL_TIMEOUT):
+        return await anyio.to_thread.run_sync(session.stop, abandon_on_cancel=True, limiter=threads)
+    return False
+
+
+def _timeout_message(timeout: int, stopped: bool, read_only: bool) -> str:
+    message = f"The statement ran longer than the {timeout}-second limit"
+    if not stopped:
+        return (
+            f"{message}. MySQL did not respond to the request to stop it, so it may still be "
+            "running on the server."
+        )
+    if read_only:
+        return (
+            f"{message} and was stopped. Narrow it down, for example with a WHERE clause, a "
+            "LIMIT or an index."
+        )
+    return (
+        f"{message} and was stopped. Changes it made before that may have been kept, for "
+        "example by earlier statements of a procedure; check with mysql_query."
+    )
+
+
+class _ReadLimitError(Exception):
+    """MySQL sent more than the call may read."""
+
+
+class _Broker(NetworkBrokerPlain):
+    """Reads packets like Connector/Python's own broker, within an optional byte budget.
+
+    The budget is checked against a packet's length before its payload is read, so a huge row
+    is refused without being allocated.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.budget: int | None = None
+
+    def recv(self, sock: socket.socket, address: str) -> bytearray:
         try:
-            with anyio.fail_after(timeout):
-                return await anyio.to_thread.run_sync(run, abandon_on_cancel=True)
-        except TimeoutError:
-            if not session.connected:
-                raise ToolError(f"Timed out connecting to MySQL at {address}") from None
-            raise ToolError(
-                f"The statement ran longer than the {timeout}-second limit and was stopped. "
-                "Narrow it down, for example with a WHERE clause, a LIMIT or an index."
-            ) from None
-        except MySQLError as exc:
-            if _is_server_error(exc):
-                message = _first_line(exc.msg or str(exc))
-                raise ToolError(f"MySQL error {exc.errno}: {message}") from exc
-            raise _connection_error(exc, address, connected=session.connected) from exc
-        # The connector passes some socket and TLS errors through as they are.
-        except OSError as exc:
-            raise _connection_error(exc, address, connected=session.connected) from exc
-        finally:
-            if not session.finished:
-                with anyio.CancelScope(shield=True):
-                    await anyio.to_thread.run_sync(session.stop)
+            header = self._recv_chunk(sock, size=_PACKET_HEADER_LENGTH)
+            length = int.from_bytes(header[:3], "little")
+            self._pktnr = header[3]
+            if self.budget is not None:
+                if length > self.budget:
+                    raise _ReadLimitError
+                self.budget -= length
+            return header + self._recv_chunk(sock, size=length)
+        except TimeoutError as err:
+            raise ReadTimeoutError(errno=3024, msg="Timed out reading from MySQL") from err
+        except OSError as err:
+            raise OperationalError(errno=2055, values=(address, str(err))) from err
+
+
+class _TCPSocket(MySQLTCPSocket):
+    def __init__(self, host: str, port: int, *, force_ipv6: bool, broker: _Broker) -> None:
+        super().__init__(host=host, port=port, force_ipv6=force_ipv6)
+        self._netbroker = broker
+
+
+class _Connection(MySQLConnection):
+    """A connection whose reads can be capped and whose socket can be cut from another thread.
+
+    Both rely on overriding protected parts of Connector/Python 26.
+    """
+
+    def __init__(self, *, require_tls: bool, **kwargs: Any) -> None:
+        self.broker = _Broker()
+        self._require_tls = require_tls
+        super().__init__(**kwargs)
+
+    def _get_connection(self) -> MySQLSocket:
+        connection = _TCPSocket(
+            self.server_host, self.server_port, force_ipv6=self._force_ipv6, broker=self.broker
+        )
+        connection.set_connection_timeout(self._connection_timeout)
+        return connection
+
+    def _do_handshake(self) -> None:
+        super()._do_handshake()
+        # PREFERRED and REQUIRED both use TLS when the server offers it; REQUIRED refuses
+        # before authenticating when it does not.
+        if self._require_tls and not self._client_flags & ClientFlag.SSL:
+            raise InterfaceError("The server does not offer TLS, which REQUIRED needs.", 2026)
+
+    def abort(self) -> None:
+        """Cut the socket, so that a read blocked in another thread returns at once."""
+        if self._socket is not None and self._socket.sock is not None:
+            with contextlib.suppress(OSError):
+                self._socket.sock.shutdown(socket.SHUT_RDWR)
+
+
+def _connect(config: Config, *, timeout: int | None = None) -> _Connection:
+    """Open a connection; `timeout` bounds connecting and every later read and write."""
+    io_timeout = timeout or config.query_timeout + _KILL_TIMEOUT
+    return _Connection(
+        require_tls=config.ssl_mode == "REQUIRED",
+        host=config.host,
+        port=config.port,
+        user=config.user,
+        password=config.password,
+        database=config.database,
+        # Without multi-statements, MySQL rejects "SELECT 1; DROP TABLE t" as a syntax error.
+        client_flags=[-ClientFlag.MULTI_STATEMENTS],
+        allow_local_infile=False,
+        autocommit=True,
+        connection_timeout=timeout or config.query_timeout,
+        # A safety net: the deadline cuts the socket long before these expire.
+        read_timeout=io_timeout,
+        write_timeout=io_timeout,
+        ssl_disabled=config.ssl_mode == "DISABLED",
+        ssl_ca=config.ssl_ca,
+        ssl_verify_cert=config.ssl_mode in ("VERIFY_CA", "VERIFY_IDENTITY"),
+        ssl_verify_identity=config.ssl_mode == "VERIFY_IDENTITY",
+    )
 
 
 class _Session:
@@ -159,18 +307,19 @@ class _Session:
     def __init__(self, config: Config) -> None:
         self._config = config
         self._lock = threading.Lock()
-        self._thread_id: int | None = None
+        self._connection: _Connection | None = None
         self.connected = False
         self.finished = False
 
     def run(self, sql: str, reader: _Reader[T], *, read_only: bool) -> T:
+        if read_only and (reason := read_only_violation(sql)):
+            raise ToolError(reason)
         connection = _connect(self._config)
         with self._lock:
             if self.finished:  # The caller gave up while this thread was connecting.
                 connection.shutdown()
                 raise TimeoutError
-            self._thread_id = connection.connection_id
-            self.connected = True
+            self._connection, self.connected = connection, True
         complete = False
         try:
             timeout = self._config.query_timeout
@@ -182,17 +331,18 @@ class _Session:
                 connection.cmd_query("START TRANSACTION READ ONLY")
             else:
                 connection.cmd_query(f"SET SESSION {limits}")
+            connection.broker.budget = READ_LIMIT
             # Sends the statement as is (a cursor would rewrite DELIMITER commands) and yields
             # each result in turn, as a CALL can return several.
             result, complete = reader(connection, connection.cmd_query_iter(sql))
             return result
         except MySQLError as exc:
-            complete = _is_server_error(exc)  # MySQL reported an error: the statement is over.
+            complete = bool(exc.sqlstate)  # MySQL reported an error: the statement is over.
             raise
         finally:
             if complete:
                 with self._lock:
-                    self._thread_id, self.finished = None, True
+                    self._connection, self.finished = None, True
                 try:
                     connection.close()
                 except (MySQLError, OSError):
@@ -202,74 +352,94 @@ class _Session:
                 self.stop()
                 connection.shutdown()
 
-    def stop(self) -> None:
-        """Kill the connection from a second one, which stops its statement at once.
+    def stop(self) -> bool:
+        """Cut the connection and kill it from a second one, which stops its statement.
 
-        Every account may kill its own connections. Dropping the socket instead would leave
-        the statement running until the server next writes to it.
+        Every account may kill its own connections; cutting the socket alone would leave the
+        statement running until the server next writes to it. Returns whether the statement is
+        known to be stopped.
         """
         with self._lock:
-            thread_id, self._thread_id = self._thread_id, None
+            connection, self._connection = self._connection, None
             self.finished = True
-        if thread_id is None:
-            return
+        if connection is None:
+            return True
+        connection.abort()
+        thread_id = connection.connection_id
         try:
             killer = _connect(self._config, timeout=_KILL_TIMEOUT)
             try:
                 killer.cmd_query(f"KILL {thread_id}")
             finally:
-                killer.close()
+                with contextlib.suppress(MySQLError, OSError):
+                    killer.close()
         except MySQLError as exc:
-            if exc.errno != errorcode.ER_NO_SUCH_THREAD:  # Already gone.
-                logger.warning("Could not stop MySQL connection %s: %s", thread_id, exc)
+            if exc.errno == errorcode.ER_NO_SUCH_THREAD:  # Already gone.
+                return True
+            logger.warning("Could not stop MySQL connection %s: %s", thread_id, _describe(exc))
+            return False
         except OSError as exc:
-            logger.warning("Could not stop MySQL connection %s: %s", thread_id, exc)
+            logger.warning("Could not stop MySQL connection %s: %s", thread_id, _describe(exc))
+            return False
+        return True
 
 
-def _connect(config: Config, timeout: int | None = None) -> MySQLConnection:
-    connection = MySQLConnection(
-        host=config.host,
-        port=config.port,
-        user=config.user,
-        password=config.password,
-        database=config.database,
-        # Without multi-statements, MySQL rejects "SELECT 1; DROP TABLE t" as a syntax error.
-        client_flags=[-ClientFlag.MULTI_STATEMENTS],
-        allow_local_infile=False,
-        autocommit=True,
-        # Bounds connecting and every socket read, so that a worker thread whose call was
-        # abandoned cannot block for long even if its connection could not be killed.
-        connection_timeout=timeout or config.query_timeout + _KILL_TIMEOUT,
-        ssl_disabled=config.ssl_mode == "DISABLED",
-        ssl_ca=config.ssl_ca,
-        ssl_verify_cert=config.ssl_mode in ("VERIFY_CA", "VERIFY_IDENTITY"),
-        ssl_verify_identity=config.ssl_mode == "VERIFY_IDENTITY",
-    )
-    # PREFERRED and REQUIRED both use TLS when the server offers it; only REQUIRED insists.
-    if config.ssl_mode == "REQUIRED" and not connection.is_secure:
-        connection.shutdown()
-        raise ToolError(
-            f"MySQL at {config.host}:{config.port} does not offer TLS, "
-            "which MYSQL_SSL_MODE=REQUIRED needs."
+def check_read_only_account(config: Config) -> None:
+    """Refuse an account whose active privileges go beyond reading.
+
+    mysql_query's own checks cannot stop everything a privileged account can do through a
+    SELECT, such as built-in functions and stored functions that change the server.
+    """
+    try:
+        connection = _connect(config)
+        try:
+            cursor = connection.cursor()
+            # Without FOR, SHOW GRANTS includes the privileges of the session's active roles,
+            # which are the roles every call of this server runs with.
+            cursor.execute("SHOW GRANTS")
+            grants = [str(row[0]) for row in cursor.fetchall()]
+        finally:
+            connection.close()
+    except (MySQLError, OSError) as exc:
+        raise AccountError(
+            f"Could not check the privileges of MySQL user {config.user!r} at "
+            f"{config.host}:{config.port}: {_describe(exc)}"
+        ) from exc
+    if extra := write_privileges(grants, allowed=READ_ONLY_PRIVILEGES):
+        shown = extra[:_PRIVILEGES_SHOWN]
+        named = ", ".join(shown) + (
+            f" and {len(extra) - len(shown)} more" if extra[len(shown) :] else ""
         )
-    return connection
+        raise AccountError(
+            f"MySQL user {config.user!r} has privileges beyond reading ({named}), "
+            "so the server will not start read-only. Use an account with only SELECT and "
+            "SHOW VIEW, as the README shows, or set MYSQL_ALLOW_WRITE=true to allow changes."
+        )
 
 
 def _read_rows(
-    connection: MySQLConnection, results: Iterator[ResultType], *, max_rows: int
+    connection: _Connection, results: Iterator[ResultType], *, max_rows: int
 ) -> tuple[QueryResult, bool]:
     """Read rows until the end, max_rows or MAX_RESULT_BYTES, whichever comes first."""
-    descriptions = cast("list[DescriptionType]", next(results).get("columns") or [])
+    try:
+        first = next(results)
+    except _ReadLimitError:
+        raise ToolError(_TOO_MANY_COLUMNS) from None
+    descriptions = cast("list[DescriptionType]", first.get("columns") or [])
     columns = [Column(name=d[0], type=_type_name(d)) for d in descriptions]
+    size = _json_size([c.model_dump() for c in columns])
+    if size > MAX_RESULT_BYTES:
+        raise ToolError(_TOO_MANY_COLUMNS)
     rows: list[list[Any]] = []
-    size = 0
     complete = not descriptions
     while not complete:
-        raw = cast("tuple[bytes | None, ...] | None", connection.get_row(raw=True)[0])
+        try:
+            raw = cast("tuple[bytes | None, ...] | None", connection.get_row(raw=True)[0])
+        except _ReadLimitError:
+            break
         if raw is None:
             complete = True
-        # The connector holds a whole row in memory (at most the server's
-        # max_allowed_packet); a row whose raw bytes cannot fit is not converted.
+        # A row whose raw bytes cannot fit is not converted.
         elif len(rows) == max_rows or sum(len(v) for v in raw if v is not None) > (
             MAX_RESULT_BYTES - size
         ):
@@ -286,16 +456,28 @@ def _read_rows(
     return result, complete
 
 
-def _drain(
-    connection: MySQLConnection, results: Iterator[ResultType]
-) -> tuple[ExecuteResult, bool]:
+_TOO_MANY_COLUMNS = (
+    "The result has too many columns, or column names too long, to return; select fewer."
+)
+
+
+def _drain(connection: _Connection, results: Iterator[ResultType]) -> tuple[ExecuteResult, bool]:
     """Read and discard every result, keeping the counts of the last one."""
     last: ResultType = {}
-    for result in results:
-        if "columns" in result:
-            while connection.get_row(raw=True)[0] is not None:
-                pass
-        last = result
+    try:
+        for result in results:
+            if "columns" in result:
+                connection.broker.budget = READ_LIMIT
+                while connection.get_row(raw=True)[0] is not None:
+                    connection.broker.budget = READ_LIMIT
+            last = result
+            connection.broker.budget = READ_LIMIT
+    except _ReadLimitError:
+        raise ToolError(
+            f"The statement returned a row larger than {READ_LIMIT // 1024 // 1024} MiB, which "
+            "mysql_execute does not read, so it was stopped. Changes it made before that may "
+            "have been kept; check with mysql_query, and read rows with mysql_query."
+        ) from None
     counts = {
         "rows_affected": last.get("affected_rows", 0),
         "last_insert_id": last.get("insert_id", 0),
@@ -303,13 +485,14 @@ def _drain(
     return ExecuteResult.model_validate(counts), True
 
 
-def _is_server_error(exc: MySQLError) -> bool:
-    return bool(exc.errno) and exc.errno < _FIRST_CLIENT_ERROR
+def _describe(exc: Exception) -> str:
+    """One line about a connector or socket error."""
+    text = exc.msg if isinstance(exc, MySQLError) and exc.msg else str(exc)
+    return _first_line(text) or type(exc).__name__
 
 
 def _connection_error(exc: Exception, address: str, *, connected: bool) -> ToolError:
-    text = exc.msg if isinstance(exc, MySQLError) and exc.msg else str(exc)
-    message = _first_line(text) or type(exc).__name__
+    message = _describe(exc)
     if not connected:
         return ToolError(f"Cannot connect to MySQL at {address}: {message}")
     return ToolError(f"Lost the connection to MySQL at {address}: {message}")

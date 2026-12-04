@@ -405,7 +405,7 @@ dev = [
 requires-dist = [
     { name = "anyio", specifier = ">=4.5" },
     { name = "mcp", specifier = ">=2.3,<3" },
-    { name = "mysql-connector-python", specifier = ">=26.10" },
+    { name = "mysql-connector-python", specifier = ">=26.10,<27" },
     { name = "pydantic", specifier = ">=2.11" },
 ]
 

@@ -1,6 +1,7 @@
 """MCP server exposing MySQL through a read-only query tool and an opt-in write tool."""
 
 import json
+import logging
 import os
 import sys
 from importlib.metadata import version
@@ -11,7 +12,7 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
 
 from .config import Config, ConfigError
-from .database import Database, ExecuteResult, QueryResult
+from .database import AccountError, Database, ExecuteResult, QueryResult, check_read_only_account
 
 INSTRUCTIONS = (
     "Tables can be large, so look at the schema first, then prefer aggregations, filters on "
@@ -19,17 +20,15 @@ INSTRUCTIONS = (
     "back with mysql_query to confirm them."
 )
 
-Sql = Annotated[
-    str,
-    Field(min_length=1, description="A single MySQL SQL statement."),
-]
+# Emptiness is checked by the tool, which answers in one line; schema violations do not.
+Sql = Annotated[str, Field(description="A single MySQL SQL statement.")]
 
 QUERY_DESCRIPTION = """Run one read-only SQL statement on MySQL and return the resulting rows.
 
 Use this for everything that reads data or metadata. The statement must start with SELECT, \
-WITH, TABLE, VALUES, SHOW, DESCRIBE or EXPLAIN, and runs in a read-only transaction, so it \
-cannot change data or schema. Executable comments (/*! ... */) and SELECT ... INTO OUTFILE or \
-DUMPFILE are refused.
+WITH, TABLE, VALUES, SHOW, DESCRIBE or EXPLAIN, and runs in a read-only transaction with an \
+account that may only read, so it cannot change data or schema. Executable comments \
+(/*! ... */) and the words OUTFILE and DUMPFILE are refused.
 
 Send exactly one statement per call. Prefer `schema.table` names; unqualified names refer to \
 the server's configured default schema, if any. Every call is independent: user variables, \
@@ -52,8 +51,9 @@ EXECUTE_DESCRIPTION = """Run one SQL statement that changes data or schema on My
 
 Use this only for INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, TRUNCATE, CALL and similar \
 statements, and only when the user asked for the change. Use mysql_query for reading, \
-including to verify the outcome. Changes are committed when the call returns; DELETE, DROP \
-and TRUNCATE cannot be undone.
+including to verify the outcome. Each statement commits as it runs (autocommit) and cannot \
+be undone; when a call fails or is stopped, earlier statements of a procedure may have \
+committed, so check with mysql_query.
 
 Send exactly one statement per call and use `schema.table` names. Every call runs in its own \
 session with autocommit, so USE, SET, transactions, locks and temporary tables have no effect \
@@ -106,8 +106,12 @@ def _structured(result: BaseModel) -> CallToolResult:
 
 
 def main() -> None:
+    # Connector/Python logs every authentication at INFO, which MCPServer would print.
+    logging.getLogger("mysql.connector").setLevel(logging.WARNING)
     try:
         config = Config.from_env(os.environ)
-    except ConfigError as exc:
+        if not config.allow_write:
+            check_read_only_account(config)
+    except (ConfigError, AccountError) as exc:
         sys.exit(f"mysqldb-mcp-server: {exc}")
     build_server(config).run()

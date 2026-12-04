@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal, get_args
 
 SslMode = Literal["DISABLED", "PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY"]
@@ -30,6 +31,8 @@ class Config:
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Config":
         ssl_ca = env.get("MYSQL_SSL_CA", "").strip() or None
+        if ssl_ca and not Path(ssl_ca).is_file():
+            raise ConfigError(f"MYSQL_SSL_CA must name a CA certificate file, got {ssl_ca!r}")
         return cls(
             host=_get_required(env, "MYSQL_HOST"),
             user=_get_required(env, "MYSQL_USER"),
@@ -75,6 +78,7 @@ def _get_int(env: Mapping[str, str], name: str, *, default: int, maximum: int) -
     raw = env.get(name, "").strip()
     if not raw:
         return default
-    if not raw.isdecimal() or not 1 <= int(raw) <= maximum:
+    digits = raw.isascii() and raw.isdigit() and len(raw) <= len(str(maximum))
+    if not digits or not 1 <= int(raw) <= maximum:
         raise ConfigError(f"{name} must be a whole number from 1 to {maximum}, got {raw!r}")
     return int(raw)
