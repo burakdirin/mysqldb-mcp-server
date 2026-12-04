@@ -12,7 +12,8 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
 
 from .config import Config, ConfigError
-from .database import AccountError, Database, ExecuteResult, QueryResult, check_read_only_account
+from .database import MAX_RESULT_BYTES, Database, ExecuteResult, QueryResult
+from .privileges import AccountError, check_read_only_account
 
 INSTRUCTIONS = (
     "Tables can be large, so look at the schema first, then prefer aggregations, filters on "
@@ -23,12 +24,27 @@ INSTRUCTIONS = (
 # Emptiness is checked by the tool, which answers in one line; schema violations do not.
 Sql = Annotated[str, Field(description="A single MySQL SQL statement.")]
 
-QUERY_DESCRIPTION = """Run one read-only SQL statement on MySQL and return the resulting rows.
+
+def query_description(config: Config) -> str:
+    if config.allow_write:
+        safety = (
+            "The statement runs in a read-only transaction, so MySQL refuses writes to tables, "
+            "but this server's account may change more: functions it may run, such as stored "
+            "functions or built-in replication and InnoDB functions, can still change the "
+            "server's state. Use this tool only to read."
+        )
+    else:
+        safety = (
+            "The statement runs in a read-only transaction, and the server only runs with an "
+            "account that may only read, so it does not change data, schema or server state "
+            "itself. Views and routines owned by a more privileged account run with their "
+            "owner's rights."
+        )
+    return f"""Run one read-only SQL statement on MySQL and return the resulting rows.
 
 Use this for everything that reads data or metadata. The statement must start with SELECT, \
-WITH, TABLE, VALUES, SHOW, DESCRIBE or EXPLAIN, and runs in a read-only transaction with an \
-account that may only read, so it cannot change data or schema. Executable comments \
-(/*! ... */) and the words OUTFILE and DUMPFILE are refused.
+WITH, TABLE, VALUES, SHOW, DESCRIBE or EXPLAIN. {safety} Executable comments (/*! ... */) and \
+the words OUTFILE and DUMPFILE are refused.
 
 Send exactly one statement per call. Prefer `schema.table` names; unqualified names refer to \
 the server's configured default schema, if any. Every call is independent: user variables, \
@@ -38,16 +54,20 @@ To discover the schema, run SHOW DATABASES, then SHOW TABLES FROM <schema>, then
 DESCRIBE <schema>.<table>. information_schema.TABLES and information_schema.COLUMNS have more \
 detail, including comments.
 
-Results are capped by row count and size. When more rows match than were returned, \
-`truncated` is true; add filters, aggregations or a LIMIT instead of expecting the rest. \
-Statements that run too long are stopped. Values are JSON: DECIMAL and integers beyond 2^53 \
-come back as strings, DATE as "2024-02-29", DATETIME and TIMESTAMP as "2024-02-29T13:14:15" \
-(with fractional seconds if the column has them), TIME as MySQL writes it (for example \
-"-01:30:00" or "100:00:00"), JSON columns as JSON, BIT as integers, ENUM and SET as their text \
-("a,b"), and binary strings (BINARY, VARBINARY, BLOB, GEOMETRY, VECTOR) as "0x"-prefixed hex; \
-select ST_AsText(column) or VECTOR_TO_STRING(column) for a readable form."""
+A call is stopped after {config.query_timeout} seconds. Results are capped at \
+{config.max_rows} rows and {MAX_RESULT_BYTES // 1000} KB of JSON; when more rows match than \
+were returned, `truncated` is true, so add filters, aggregations or a LIMIT instead of \
+expecting the rest. `warnings` lists MySQL's warnings, such as division by zero. Values are \
+JSON: DECIMAL and integers beyond 2^53 come back as strings, DATE as "2024-02-29", DATETIME \
+and TIMESTAMP as "2024-02-29T13:14:15" (with fractional seconds if the column has them), TIME \
+as MySQL writes it (for example "-01:30:00" or "100:00:00"), JSON columns as JSON, BIT as \
+integers, ENUM and SET as their text ("a,b"), and binary strings (BINARY, VARBINARY, BLOB, \
+GEOMETRY, VECTOR) as "0x"-prefixed hex; select ST_AsText(column) or VECTOR_TO_STRING(column) \
+for a readable form."""
 
-EXECUTE_DESCRIPTION = """Run one SQL statement that changes data or schema on MySQL.
+
+def execute_description(config: Config) -> str:
+    return f"""Run one SQL statement that changes data or schema on MySQL.
 
 Use this only for INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, TRUNCATE, CALL and similar \
 statements, and only when the user asked for the change. Use mysql_query for reading, \
@@ -56,9 +76,9 @@ be undone; when a call fails or is stopped, earlier statements of a procedure ma
 committed, so check with mysql_query.
 
 Send exactly one statement per call and use `schema.table` names. Every call runs in its own \
-session with autocommit, so USE, SET, transactions, locks and temporary tables have no effect \
-on later calls. Rows the statement returns are discarded. Statements that run too long are \
-stopped."""
+session, so USE, SET, transactions, locks and temporary tables have no effect on later calls. \
+Rows the statement returns are discarded. A call is stopped after {config.query_timeout} \
+seconds. The result has `rows_affected`, `last_insert_id` and MySQL's `warnings`."""
 
 
 def build_server(config: Config) -> MCPServer:
@@ -73,9 +93,11 @@ def build_server(config: Config) -> MCPServer:
     )
 
     @mcp.tool(
-        title="Query MySQL (read-only)",
-        description=QUERY_DESCRIPTION,
-        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
+        title="Query MySQL",
+        description=query_description(config),
+        # Only a read-only account makes the tool read-only; with writes allowed, functions
+        # can still change the server's state.
+        annotations=ToolAnnotations(read_only_hint=not config.allow_write, open_world_hint=False),
     )
     async def mysql_query(sql: Sql) -> Annotated[CallToolResult, QueryResult]:
         return _structured(await database.query(sql))
@@ -84,7 +106,7 @@ def build_server(config: Config) -> MCPServer:
 
         @mcp.tool(
             title="Execute MySQL write statement",
-            description=EXECUTE_DESCRIPTION,
+            description=execute_description(config),
             annotations=ToolAnnotations(
                 read_only_hint=False,
                 destructive_hint=True,

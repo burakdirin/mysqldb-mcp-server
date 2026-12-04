@@ -33,13 +33,19 @@ class Config:
         ssl_ca = env.get("MYSQL_SSL_CA", "").strip() or None
         if ssl_ca and not Path(ssl_ca).is_file():
             raise ConfigError(f"MYSQL_SSL_CA must name a CA certificate file, got {ssl_ca!r}")
+        ssl_mode = _get_ssl_mode(env, has_ca=bool(ssl_ca))
+        if ssl_ca and ssl_mode not in ("VERIFY_CA", "VERIFY_IDENTITY"):
+            raise ConfigError(
+                "MYSQL_SSL_CA is only used to verify the server, so MYSQL_SSL_MODE must be "
+                f"VERIFY_CA or VERIFY_IDENTITY with it, got {ssl_mode}"
+            )
         return cls(
             host=_get_required(env, "MYSQL_HOST"),
             user=_get_required(env, "MYSQL_USER"),
             port=_get_int(env, "MYSQL_PORT", default=3306, maximum=65535),
             password=env.get("MYSQL_PASSWORD", ""),
             database=env.get("MYSQL_DATABASE", "").strip() or None,
-            ssl_mode=_get_ssl_mode(env, has_ca=bool(ssl_ca)),
+            ssl_mode=ssl_mode,
             ssl_ca=ssl_ca,
             allow_write=_get_bool(env, "MYSQL_ALLOW_WRITE", default=False),
             query_timeout=_get_int(env, "MYSQL_QUERY_TIMEOUT", default=30, maximum=3600),

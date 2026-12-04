@@ -1,10 +1,9 @@
 """The check mysql_query applies before a statement reaches MySQL.
 
-MySQL's read-only transactions block writes to tables, but not everything else a privileged
-user can do: SET GLOBAL, KILL, FLUSH, LOCK TABLES, HANDLER, GET_LOCK via DO, SHUTDOWN, and
-SELECT ... INTO OUTFILE or DUMPFILE all run in one. So only statements that start with a
-reading keyword are let through, and the check fails closed: whatever it cannot read with
-certainty is refused.
+MySQL's read-only transactions block writes to tables, but statements such as SET GLOBAL,
+KILL, FLUSH, LOCK TABLES, HANDLER, DO, SHUTDOWN and SELECT ... INTO OUTFILE or DUMPFILE still
+run in one. So only statements that start with a reading keyword are let through, and the
+check fails closed: whatever it cannot read with certainty is refused.
 """
 
 import re
@@ -13,9 +12,20 @@ READ_KEYWORDS = ("SELECT", "WITH", "TABLE", "VALUES", "SHOW", "DESC", "DESCRIBE"
 
 NOT_A_READ = (
     "mysql_query only runs one statement that starts with SELECT, WITH, TABLE, VALUES, SHOW, "
-    "DESCRIBE or EXPLAIN. Statements that change data, schema or server state need "
-    "mysql_execute, which is available only when the server runs with MYSQL_ALLOW_WRITE=true."
+    "DESCRIBE or EXPLAIN."
 )
+WRITE = (
+    f"{NOT_A_READ} Statements that change data, schema or server state need mysql_execute, "
+    "which is available only when the server runs with MYSQL_ALLOW_WRITE=true."
+)
+# First keywords of statements that change something, for pointing to mysql_execute.
+_WRITE_KEYWORDS = frozenset({
+    "ALTER", "ANALYZE", "BEGIN", "BINLOG", "CALL", "CHANGE", "CLONE", "COMMIT", "CREATE",
+    "DEALLOCATE", "DELETE", "DO", "DROP", "EXECUTE", "FLUSH", "GRANT", "HANDLER", "IMPORT",
+    "INSERT", "INSTALL", "KILL", "LOAD", "LOCK", "OPTIMIZE", "PREPARE", "PURGE", "RENAME",
+    "REPAIR", "REPLACE", "RESET", "RESTART", "REVOKE", "ROLLBACK", "SAVEPOINT", "SET",
+    "SHUTDOWN", "START", "STOP", "TRUNCATE", "UNINSTALL", "UNLOCK", "UPDATE", "XA",
+})  # fmt: skip
 EXECUTABLE_COMMENT = (
     "mysql_query does not run statements with executable comments (/*! ... */); "
     "write the SQL without them."
@@ -44,8 +54,11 @@ def read_only_violation(sql: str) -> str | None:
     # sql_mode (NO_BACKSLASH_ESCAPES, ANSI_QUOTES), and a false refusal is harmless.
     if _FILE_OUTPUT.search(sql):
         return FILE_OUTPUT
-    if first_keyword(sql) not in READ_KEYWORDS:
-        return NOT_A_READ
+    keyword = first_keyword(sql)
+    if keyword in _WRITE_KEYWORDS:
+        return WRITE
+    if keyword not in READ_KEYWORDS:
+        return f"{NOT_A_READ} Check the start of the statement." if keyword else NOT_A_READ
     return None
 
 
