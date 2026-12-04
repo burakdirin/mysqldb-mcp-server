@@ -5,11 +5,10 @@ connection does not check the server's host name under VERIFY_IDENTITY (26.10.0)
 """
 
 import contextlib
-import logging
 import socket
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from typing import Any
 
 from mysql.connector import errorcode
@@ -20,8 +19,6 @@ from mysql.connector.errors import InterfaceError, OperationalError, ReadTimeout
 from mysql.connector.network import MySQLSocket, MySQLTCPSocket, NetworkBrokerPlain
 
 from .config import Config
-
-logger = logging.getLogger(__name__)
 
 # Seconds the separate connection that kills a session may take for each step.
 KILL_TIMEOUT = 2
@@ -65,19 +62,19 @@ class ConnectGate:
         except MySQLError as exc:
             self._record(failed=not exc.sqlstate)  # An error sent by MySQL means it answered.
             raise
-        except BaseException:
+        except OSError:
             self._record(failed=True)
+            raise
+        except BaseException:
+            self._record(failed=None)  # Given up on by the caller: says nothing about MySQL.
             raise
         self._record(failed=False)
 
-    def fail(self) -> None:
-        """Record an attempt that never finished, such as one abandoned at a deadline."""
-        self._record(failed=True)
-
-    def _record(self, *, failed: bool) -> None:
+    def _record(self, *, failed: bool | None) -> None:
         with self._lock:
             self._trying = False
-            self._failed_at = time.monotonic() if failed else None
+            if failed is not None:
+                self._failed_at = time.monotonic() if failed else None
 
 
 class ConnectRefusedError(Exception):
@@ -130,9 +127,12 @@ class Connection(MySQLConnection):
     Both rely on overriding protected parts of Connector/Python 26.
     """
 
-    def __init__(self, *, require_tls: bool, **kwargs: Any) -> None:
+    def __init__(
+        self, *, require_tls: bool, on_open: Callable[["Connection"], None], **kwargs: Any
+    ) -> None:
         self.broker = _Broker()
         self._require_tls = require_tls
+        self._on_open = on_open
         super().__init__(**kwargs)
 
     def _get_connection(self) -> MySQLSocket:
@@ -140,6 +140,7 @@ class Connection(MySQLConnection):
             self.server_host, self.server_port, force_ipv6=self._force_ipv6, broker=self.broker
         )
         connection.set_connection_timeout(self._connection_timeout)
+        self._on_open(self)
         return connection
 
     def _do_handshake(self) -> None:
@@ -206,19 +207,27 @@ class Connection(MySQLConnection):
         return int(thread_id), str(server_uuid)
 
 
-def connect(config: Config, gate: ConnectGate, *, timeout: int | None = None) -> Connection:
+def connect(
+    config: Config,
+    gate: ConnectGate,
+    *,
+    timeout: int | None = None,
+    on_open: Callable[[Connection], None] = lambda _: None,
+) -> Connection:
     """Open a connection; `timeout` bounds connecting and every later read and write.
 
     By default the timeout is a little longer than the call's, as a safety net: the call's
-    deadline gives up on the connection before it expires.
+    deadline gives up on the connection before it expires. `on_open` is called with the
+    connection before it connects; whatever it raises ends the attempt.
     """
     with gate.attempt(f"{config.host}:{config.port}"):
-        return _open(config, timeout or config.query_timeout + KILL_TIMEOUT)
+        return _open(config, timeout or config.query_timeout + KILL_TIMEOUT, on_open)
 
 
-def _open(config: Config, timeout: int) -> Connection:
+def _open(config: Config, timeout: int, on_open: Callable[[Connection], None]) -> Connection:
     return Connection(
         require_tls=config.ssl_mode == "REQUIRED",
+        on_open=on_open,
         host=config.host,
         port=config.port,
         user=config.user,
@@ -238,8 +247,8 @@ def _open(config: Config, timeout: int) -> Connection:
     )
 
 
-def kill(config: Config, gate: ConnectGate, thread_id: int, server_uuid: str) -> bool:
-    """Kill a session from a new connection; return whether it is known to be stopped.
+def kill(config: Config, gate: ConnectGate, thread_id: int, server_uuid: str) -> str | None:
+    """Kill a session from a new connection; return why it could not be, or None if it was.
 
     Every account may kill its own sessions. Behind a proxy or load balancer the new connection
     may reach another server, where the same id is someone else's session, so the kill only
@@ -254,24 +263,21 @@ def kill(config: Config, gate: ConnectGate, thread_id: int, server_uuid: str) ->
         try:
             _, reached = killer.identity()
             if reached != server_uuid:
-                logger.warning(
-                    "Did not stop MySQL session %s: a new connection reached another server",
-                    thread_id,
-                )
-                return False
+                return "a new connection reached another MySQL server"
             killer.cmd_query(f"KILL {thread_id}")
         finally:
             with contextlib.suppress(MySQLError, OSError):
                 killer.close()
+    except ConnectRefusedError:
+        return "no connection is opened for a while after a failed one"
     except MySQLError as exc:
         if exc.errno == errorcode.ER_NO_SUCH_THREAD:  # Already gone.
-            return True
-        logger.warning("Could not stop MySQL session %s: %s", thread_id, describe(exc))
-        return False
-    except (OSError, ConnectRefusedError) as exc:
-        logger.warning("Could not stop MySQL session %s: %s", thread_id, describe(exc))
-        return False
-    return True
+            return None
+        # Errors MySQL sends name the problem; the connector's own are about not reaching it.
+        return describe(exc) if exc.sqlstate else "MySQL did not respond"
+    except OSError:
+        return "MySQL did not respond"
+    return None
 
 
 def describe(exc: Exception) -> str:

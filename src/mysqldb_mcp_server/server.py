@@ -3,8 +3,9 @@
 import json
 import logging
 import os
+import signal
 import sys
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from importlib.metadata import version
 from typing import Annotated
@@ -88,12 +89,16 @@ seconds. The result has `rows_affected` (for a CALL, that of the procedure's las
 statement), `last_insert_id` and MySQL's `warnings`."""
 
 
-def build_server(config: Config) -> MCPServer[Database]:
+def build_server(
+    config: Config, on_start: Callable[[Database], None] = lambda _: None
+) -> MCPServer[Database]:
     @asynccontextmanager
     async def lifespan(_: MCPServer[Database]) -> AsyncGenerator[Database, None]:
         # On shutdown, waits for statements still being stopped (each at most STOP_SECONDS).
         async with anyio.create_task_group() as tasks:
-            yield Database(config, tasks)
+            database = Database(config, tasks)
+            on_start(database)
+            yield database
 
     mcp = MCPServer(
         "mysql",
@@ -153,4 +158,31 @@ def main() -> None:
             check_read_only_account(config)
     except (ConfigError, AccountError) as exc:
         sys.exit(f"mysqldb-mcp-server: {exc}")
-    build_server(config).run()
+    anyio.run(_serve, config)
+
+
+async def _serve(config: Config) -> None:
+    """Serve over stdio until stdin closes, or until SIGTERM or SIGINT.
+
+    When stdin closes, the server's lifespan finishes stopping statements still running before
+    the process exits. A signal cancels the calls in progress and waits for the same, but then
+    exits at once: the SDK reads stdin in a thread that cancellation cannot interrupt, so the
+    process would otherwise wait for stdin to close.
+    """
+    databases: list[Database] = []
+    async with anyio.create_task_group() as group:
+        if sys.platform != "win32":  # anyio has no signal receivers on Windows.
+            group.start_soon(_exit_on_signal, group.cancel_scope, databases)
+        await build_server(config, databases.append).run_stdio_async()
+        group.cancel_scope.cancel()
+
+
+async def _exit_on_signal(scope: anyio.CancelScope, databases: list[Database]) -> None:
+    with anyio.open_signal_receiver(signal.SIGTERM, signal.SIGINT) as signals:
+        async for _ in signals:
+            break
+    scope.cancel()
+    with anyio.CancelScope(shield=True):
+        for database in databases:
+            await database.wait_idle()
+    os._exit(0)

@@ -9,13 +9,15 @@ The rules, in order:
    nothing more to send for it ("done"). An error MySQL reports also means done.
 4. Close the connection: politely when done or never sent; otherwise at once, as MySQL may
    still be sending, or computing.
-5. stop(): if the statement was sent and is not done, wait a moment and kill the session, on
-   the same server only. MySQL must never be killed while it may be blocked writing to us
-   (see connection.kill), which is why our side is closed first.
+5. stop(), only after run() has returned: if the statement was sent and is not done, wait a
+   moment and kill the session, on the same server only. MySQL must never be killed while it
+   may be blocked writing to us (see connection.kill), which is why our side is closed first.
 
-run() executes in a worker thread. stop() runs in another thread: after run() returned, when a
-result was cut short, or at the deadline while run() is still blocked, in which case it shuts
-the socket down so that run() returns and closes the connection (step 4).
+run() and stop() execute in a worker thread, one after the other. abandon() may be called from
+any thread at any time: it makes run() return as soon as possible, by refusing to start
+anything new and by shutting the socket down once connected. A handshake in progress is let
+finish (it is bounded by the connect timeout): cutting it would count against the server's
+max_connect_errors.
 """
 
 import threading
@@ -25,13 +27,15 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mysql.connector.errors import Error as MySQLError
 
 from .config import Config
-from .connection import ConnectGate, Connection, connect, kill
+from .connection import KILL_TIMEOUT, ConnectGate, Connection, connect, kill
 from .privileges import extra_privileges, name_privileges
 from .results import Reader, T
 from .statements import read_only_violation
 
 # Seconds MySQL is given to notice that the client of a session is gone before it is killed.
 STOP_GRACE = 0.5
+# Most seconds stop() takes: the grace, then connecting, checking the server and killing.
+STOP_SECONDS = STOP_GRACE + 3 * KILL_TIMEOUT
 
 
 class AbandonedError(Exception):
@@ -41,7 +45,6 @@ class AbandonedError(Exception):
 class Session:
     def __init__(self, config: Config, gate: ConnectGate, *, read_only: bool) -> None:
         self.read_only = read_only
-        self.connected = False
         self._config = config
         self._gate = gate
         self._lock = threading.Lock()
@@ -52,20 +55,25 @@ class Session:
         self._abandoned = False
 
     @property
-    def needs_stop(self) -> bool:
-        """Whether the statement was sent and MySQL may still be working on it."""
+    def connected(self) -> bool:
+        """Whether the session got as far as having an identity on the server."""
         with self._lock:
-            return self._sent and not self._done
+            return self._identity is not None
+
+    @property
+    def sent(self) -> bool:
+        with self._lock:
+            return self._sent
 
     def run(self, sql: str, reader: Reader[T]) -> T:
         if self.read_only and (reason := read_only_violation(sql)):
             raise ToolError(reason)
-        connection = connect(self._config, self._gate)
+        connection = connect(self._config, self._gate, on_open=self._check_abandoned)
         try:
             with self._lock:
                 if self._abandoned:
                     raise AbandonedError
-                self._connection, self.connected = connection, True
+                self._connection = connection
             identity = connection.identity()
             with self._lock:
                 self._identity = identity
@@ -97,6 +105,12 @@ class Session:
             else:
                 connection.discard()
 
+    def _check_abandoned(self, _: Connection) -> None:
+        """Called before connecting: a call given up by then does not connect at all."""
+        with self._lock:
+            if self._abandoned:
+                raise AbandonedError
+
     def _prepare(self, connection: Connection) -> None:
         timeout = self._config.query_timeout
         # max_execution_time covers only SELECT and hints can lift it, so the deadline is what
@@ -117,19 +131,18 @@ class Session:
         connection.cmd_query("START TRANSACTION READ ONLY")
 
     def abandon(self) -> None:
-        """Make run() stop as soon as possible, without waiting: nothing new is started."""
+        """Make run() return as soon as possible: nothing new is started, the socket is cut."""
         with self._lock:
             self._abandoned = True
             connection = self._connection
         if connection is not None:
             connection.abort()
 
-    def stop(self) -> bool:
-        """Abandon the call and kill its statement if needed; return whether it is stopped."""
-        self.abandon()
+    def stop(self) -> str | None:
+        """After run(): kill the statement if it may still run; return why that failed, if so."""
         with self._lock:
             identity = self._identity if self._sent and not self._done else None
         if identity is None:
-            return True
+            return None
         time.sleep(STOP_GRACE)
         return kill(self._config, self._gate, *identity)
