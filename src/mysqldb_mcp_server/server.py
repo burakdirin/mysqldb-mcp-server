@@ -169,6 +169,11 @@ def main() -> None:
     os._exit(0)
 
 
+# Seconds given to the MCP server, after the last session ended, to answer the calls it still
+# has and write the responses before a signal exits the process.
+_ANSWER_SECONDS = 0.2
+
+
 async def _serve(config: Config) -> None:
     """Serve over stdio until stdin closes, or until SIGTERM, SIGINT or SIGHUP.
 
@@ -177,14 +182,13 @@ async def _serve(config: Config) -> None:
     """
     databases: list[Database] = []
     async with anyio.create_task_group() as group:
-        listening = anyio.CancelScope(shield=True)
         if sys.platform != "win32":  # anyio has no signal receivers on Windows.
-            group.start_soon(_handle_signals, listening, databases)
+            group.start_soon(_handle_signals, databases)
         await build_server(config, databases.append).run_stdio_async()
-        listening.cancel()
+        group.cancel_scope.cancel()
 
 
-async def _handle_signals(listening: anyio.CancelScope, databases: list[Database]) -> None:
+async def _handle_signals(databases: list[Database]) -> None:
     """On a first signal, shut down as when stdin closes; on a second, exit at once.
 
     The calls are ended through the databases rather than by cancelling the MCP server: its
@@ -193,7 +197,7 @@ async def _handle_signals(listening: anyio.CancelScope, databases: list[Database
     """
     shutting_down = False
     signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
-    with listening, anyio.open_signal_receiver(*signals) as received:
+    with anyio.open_signal_receiver(*signals) as received:
         async with anyio.create_task_group() as group:
             async for _ in received:
                 if shutting_down:
@@ -205,14 +209,5 @@ async def _handle_signals(listening: anyio.CancelScope, databases: list[Database
 async def _shut_down_and_exit(databases: list[Database]) -> None:
     for database in databases:
         await database.shut_down()
-    # Requests already sent are answered, refused as the server is shutting down, and the MCP
-    # server's own task writes the responses; give that a moment, within a bound.
-    with anyio.move_on_after(_ANSWER_SECONDS):
-        for database in databases:
-            await database.wait_quiet(_QUIET_SECONDS)
-    await anyio.sleep(_QUIET_SECONDS)
+    await anyio.sleep(_ANSWER_SECONDS)
     os._exit(0)
-
-
-_ANSWER_SECONDS = 1
-_QUIET_SECONDS = 0.2

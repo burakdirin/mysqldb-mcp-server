@@ -17,8 +17,9 @@ from .session import STOP_SECONDS, Session
 
 # Most seconds shutting down waits for sessions to end.
 SHUTDOWN_SECONDS = STOP_SECONDS + 2
-# A call that gets a slot with less than this share of its time left gives up as busy.
-_MIN_TIME_LEFT = 0.25
+# A call that gets a slot with less time left than this gives up as busy.
+_MIN_SECONDS_LEFT = 0.5
+_SHUTTING_DOWN = "The server is shutting down."
 # Longest statement either tool accepts, in characters.
 MAX_SQL_LENGTH = 1_000_000
 # Calls that run at once, from the start of their session until it is over, including any
@@ -52,9 +53,7 @@ class Database:
         self._slots = anyio.CapacityLimiter(CONCURRENT_CALLS)
         self._gate = ConnectGate()
         self._sessions: set[Session] = set()  # Sessions not over yet.
-        self._calls = 0  # Calls not answered yet.
-        self._started = 0  # Calls ever started.
-        self._idle = anyio.Event()
+        self._idle = anyio.Event()  # Set while there are no sessions.
         self._idle.set()
         self._closing = False
 
@@ -69,15 +68,6 @@ class Database:
             session.abandon()
         with anyio.move_on_after(SHUTDOWN_SECONDS):
             await self._idle.wait()
-
-    async def wait_quiet(self, seconds: float) -> None:
-        """Wait until no call has run for `seconds`, as when the last requests are answered."""
-        while True:
-            await self._idle.wait()
-            started = self._started
-            await anyio.sleep(seconds)
-            if self._idle.is_set() and started == self._started:
-                return
 
     async def query(self, sql: str) -> QueryResult:
         """Run one reading statement in a read-only transaction; return at most max_rows rows."""
@@ -95,18 +85,7 @@ class Database:
         if len(sql) > MAX_SQL_LENGTH:
             raise ToolError(f"The statement is longer than {MAX_SQL_LENGTH:,} characters.")
         if self._closing:
-            raise ToolError("The server is shutting down.")
-        if self._idle.is_set():
-            self._idle = anyio.Event()
-        self._calls += 1
-        self._started += 1
-        try:
-            return await self._call(sql, reader, read_only=read_only)
-        finally:
-            self._calls -= 1
-            self._check_idle()
-
-    async def _call(self, sql: str, reader: Reader[T], *, read_only: bool) -> T:
+            raise ToolError(_SHUTTING_DOWN)
         cfg = self._config
         session = Session(cfg, self._gate, read_only=read_only)
         outcome: _Outcome[T] = _Outcome()
@@ -116,11 +95,11 @@ class Database:
             with anyio.fail_after(cfg.query_timeout):
                 await self._slots.acquire_on_behalf_of(session)
                 waited = anyio.current_time() - start
-                if self._closing or cfg.query_timeout - waited < _MIN_TIME_LEFT * cfg.query_timeout:
-                    # Too little time left to be worth starting.
+                if self._closing or cfg.query_timeout - waited < _MIN_SECONDS_LEFT:
                     self._slots.release_on_behalf_of(session)
-                    waited = None
-                    raise TimeoutError
+                    raise ToolError(_SHUTTING_DOWN if self._closing else _busy(cfg.query_timeout))
+                if self._idle.is_set():
+                    self._idle = anyio.Event()
                 self._sessions.add(session)
                 self._tasks.start_soon(
                     self._runner, session, partial(session.run, sql, reader), outcome
@@ -128,9 +107,7 @@ class Database:
                 await outcome.returned.wait()
         except TimeoutError:
             if waited is None:
-                if self._closing:
-                    raise ToolError("The server is shutting down.") from None
-                raise _busy_error(cfg.query_timeout) from None
+                raise ToolError(_busy(cfg.query_timeout)) from None
             session.abandon()
             raise ToolError((await self._timed_out(session, outcome, waited)).message()) from None
         except anyio.get_cancelled_exc_class():
@@ -138,7 +115,7 @@ class Database:
             raise
         if outcome.error is not None:
             if self._closing:  # Cut short by shut_down(), whatever the error says.
-                raise ToolError("The server is shutting down.") from outcome.error
+                raise ToolError(_SHUTTING_DOWN) from outcome.error
             raise _error(cfg, outcome.error, connected=session.connected) from outcome.error
         return cast("T", outcome.result)
 
@@ -176,17 +153,17 @@ class Database:
                 outcome.error = exc
             outcome.returned.set()
             stop = session.stop
-            outcome.stop_failure = await anyio.to_thread.run_sync(stop, abandon_on_cancel=True)
+            try:
+                outcome.stop_failure = await anyio.to_thread.run_sync(stop, abandon_on_cancel=True)
+            except Exception as exc:  # noqa: BLE001 - such as no thread left for the kill's timer
+                outcome.stop_failure = f"stopping it failed ({type(exc).__name__})"
         finally:
             outcome.returned.set()
             outcome.finished.set()
             self._slots.release_on_behalf_of(session)
             self._sessions.discard(session)
-            self._check_idle()
-
-    def _check_idle(self) -> None:
-        if not self._calls and not self._sessions:
-            self._idle.set()
+            if not self._sessions:
+                self._idle.set()
 
 
 @dataclass(frozen=True)
@@ -230,10 +207,10 @@ class TimedOut:
         return f"{message}{joined} was stopped. {advice}{retry}"
 
 
-def _busy_error(timeout: int) -> ToolError:
-    return ToolError(
-        f"The server is busy: {CONCURRENT_CALLS} calls kept running for the whole "
-        f"{timeout}-second limit of this one. Retry shortly."
+def _busy(timeout: int) -> str:
+    return (
+        f"The server is busy: all {CONCURRENT_CALLS} calls it runs at once were taken for nearly "
+        f"all of this call's {timeout}-second limit. Retry shortly."
     )
 
 
