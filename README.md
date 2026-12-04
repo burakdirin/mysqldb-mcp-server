@@ -14,32 +14,39 @@ and runs over stdio. It is tested with MySQL 8.4 and 9.7.
 | Tool | Available | What it does |
 | --- | --- | --- |
 | `mysql_query` | always | Runs one reading statement (`SELECT`, `WITH`, `TABLE`, `VALUES`, `SHOW`, `DESC`, `DESCRIBE`, `EXPLAIN`) in a read-only transaction. Returns `columns`, `rows`, `row_count`, a `truncated` flag and MySQL's `warnings`. |
-| `mysql_execute` | only with `MYSQL_ALLOW_WRITE=true` | Runs one statement that changes data or schema, with autocommit. Returns `rows_affected`, `last_insert_id` and `warnings`; rows it returns are discarded. |
+| `mysql_execute` | only with `MYSQL_ALLOW_WRITE=true` | Runs one statement that changes data or schema, with autocommit. Returns `rows_affected` (for a `CALL`, that of the procedure's last statement), `last_insert_id` and `warnings`; rows it returns are discarded. |
 
 Both tools take a single `sql` argument holding exactly one statement; the server disables
 multi-statements, so `SELECT 1; DROP TABLE t` is a syntax error. Every call opens its own
 connection, so `USE`, `SET`, user variables, temporary tables, locks and transactions do not
 carry over to the next call. Use `schema.table` names; `MYSQL_DATABASE` only sets the default.
 
-A call takes at most `MYSQL_QUERY_TIMEOUT` seconds, including any wait for a free slot (16 calls
-run at once; a call that finds none in time gets a "busy" error). At the deadline the server
-drops the statement's connection and kills its session on MySQL with `KILL` from a second
-connection, after checking that this connection reached the same server (`@@server_uuid`), as
-it may not behind a proxy. If MySQL does not answer, the error says the statement may still be
-running.
+A call gets `MYSQL_QUERY_TIMEOUT` seconds, including any wait for a free slot (16 calls run at
+once; a call that finds none in time gets a "busy" error). At the deadline the server closes the
+statement's connection, waits half a second for MySQL to notice, and then kills the session with
+`KILL` from a second connection, after checking that this connection reached the same server
+(`@@server_uuid`), as it may not behind a proxy. Stopping adds at most 5 seconds to the call;
+if MySQL does not answer in that time, the error says the statement may still be running.
+Killing only after closing matters: MySQL 8.4 and 9.7 can corrupt other clients' TLS
+connections when a session is killed while MySQL is blocked writing to it.
 
 `mysql_query` streams rows and stops at `MYSQL_MAX_ROWS` rows or 24 KB of UTF-8 JSON (column
-names included), whichever comes first; `truncated` is then `true`. A response carries the
+names included), whichever comes first; `truncated` is then `true`, and the server closes the
+connection, which ends the statement the next time MySQL sends a row. A response carries the
 rows twice, as structured content and as the same JSON in text, which keeps it well within
-the roughly 25,000 tokens that clients such as Claude Code accept from a tool. The server reads
-at most 4 MB from MySQL per call (per row for `mysql_execute`), so wide rows cannot exhaust its
-memory; MySQL itself may still use a lot of memory to build them.
+the roughly 25,000 tokens that clients such as Claude Code accept from a tool.
+
+Memory is bounded: `mysql_query` reads at most 256 KB from MySQL per call and `mysql_execute`
+at most 1 MB per row it discards, so 16 calls at once refusing 5 MB rows over TLS keep the
+server process around 150 MB (measured with 1,280 such calls). MySQL itself may still use a lot
+of memory to build large rows.
 
 Values are JSON. `DECIMAL` and integers beyond 2^53 are strings, `DATETIME` and `TIMESTAMP` are
-ISO 8601 (`2024-02-29T13:14:15.123`), `DATE` and `TIME` are as MySQL writes them (including zero
+written like `2024-02-29T13:14:15.123`, `DATE` and `TIME` are as MySQL writes them (including zero
 dates and `-01:30:00`), `JSON` columns are JSON, `BIT` is an integer, `ENUM` and `SET` are their
 text (`a,b`), and binary strings (`BINARY`, `VARBINARY`, `BLOB`, `GEOMETRY`, `VECTOR`) are
-`0x`-prefixed hex.
+`0x`-prefixed hex. `DATETIME` and `TIMESTAMP` carry no time zone; `TIMESTAMP` values are in the
+session's time zone, which is the server's default (`@@time_zone`).
 
 ## Installation
 

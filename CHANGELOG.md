@@ -24,8 +24,8 @@ A rewrite. Nothing is backward compatible with 0.1.x.
   `last_insert_id` and `warnings`.
   Errors are tool errors with the MySQL error number and message.
 - **Value representation.** Values are converted per column type: `DECIMAL` and integers beyond
-  2^53 as strings, `DATETIME` and `TIMESTAMP` as ISO 8601, `TIME` and zero dates as MySQL writes
-  them, `JSON` as JSON, binary strings as `0x` hex.
+  2^53 as strings, `DATETIME` and `TIMESTAMP` as `2024-02-29T13:14:15` without a time zone,
+  `TIME` and zero dates as MySQL writes them, `JSON` as JSON, binary strings as `0x` hex.
 - **Environment variables.** `MYSQL_HOST` and `MYSQL_USER` are now required (no `localhost` and
   `root` defaults). Added `MYSQL_PORT`, `MYSQL_SSL_MODE`, `MYSQL_SSL_CA`,
   `MYSQL_QUERY_TIMEOUT` and `MYSQL_MAX_ROWS`. `.env` files are no longer read, and invalid
@@ -33,9 +33,10 @@ A rewrite. Nothing is backward compatible with 0.1.x.
 - **MCP SDK 2.** Requires `mcp>=2.3` and `mysql-connector-python>=26.10`.
 
 ### Added
-- Every call, including waiting for one of 16 slots, is bounded by `MYSQL_QUERY_TIMEOUT`; a
-  statement still running then is stopped on the server by killing its session, only after
-  checking the kill reaches the same server. The server reads at most 4 MB from MySQL per call.
+- Every call, including waiting for one of 16 slots, gets `MYSQL_QUERY_TIMEOUT` seconds; a
+  statement still running then is stopped by closing its connection and killing its session,
+  only on the same server, which adds at most 5 seconds. Memory is bounded: `mysql_query` reads
+  at most 256 KB from MySQL per call, `mysql_execute` at most 1 MB per row.
 - A multi-stage Docker image that runs as a non-root user.
 
 ### Fixed
