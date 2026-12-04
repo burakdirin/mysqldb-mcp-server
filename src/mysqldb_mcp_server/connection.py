@@ -261,8 +261,9 @@ def kill(config: Config, gate: ConnectGate, thread_id: int, server_uuid: str) ->
 
     KILL only marks the session, whose statement goes on until it next checks (a scan in the
     tests ran up to 10 ms longer). So this returns once the session is gone, and the call's
-    slot is held until then. Every account sees its own sessions in performance_schema.processlist, which is
-    empty, and the wait skipped, when the Performance Schema is off.
+    slot is held until then. Every account sees its own sessions in
+    performance_schema.processlist, which is empty, and the wait skipped, when the Performance
+    Schema is off.
     """
     # Each step has its own timeout; this bounds them together, even against a server that
     # answers one byte at a time.
