@@ -26,7 +26,7 @@ statements run at once, counting those still being stopped; a call that finds no
 time gets a "busy" error. At the deadline the server closes the statement's connection, waits
 half a second for MySQL to notice, and then kills the session, if it still exists, with `KILL`
 from a second connection, after checking that this connection reached the same server
-(`@@server_uuid`), as it may not behind a proxy. Stopping adds at most about 7 seconds;
+(`@@server_uuid`), as it may not behind a proxy. Stopping adds at most about 4 seconds;
 if MySQL does not answer in that time, the error says the statement may still be running.
 Killing only after closing matters: MySQL 8.4 and 9.7 can corrupt other clients' TLS
 connections when a session is killed while MySQL is blocked writing to it.
@@ -36,8 +36,9 @@ names included), whichever comes first; `truncated` is then `true`. The result i
 once, and the statement is stopped the same way as at the deadline, in the background but
 still holding its slot, so a statement that goes on computing after its first rows does not
 keep running. A call the client cancels keeps its slot until its session is over too. When the server shuts
-down, whether stdin closes or it gets SIGTERM or SIGINT, it first finishes stopping such
-statements. A
+down, whether stdin closes or it gets SIGTERM, SIGINT or SIGHUP, it refuses new calls, stops
+the statements still running and answers their calls, waiting at most about 7 seconds for
+that; a second signal exits at once, which may leave a statement running. A
 response carries the rows twice, as structured content and as the same JSON in text, which
 keeps it well within the roughly 25,000 tokens that clients such as Claude Code accept from a
 tool.
