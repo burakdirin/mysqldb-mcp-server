@@ -258,12 +258,18 @@ def kill(config: Config, gate: ConnectGate, thread_id: int, server_uuid: str) ->
     Never kill a session MySQL may be blocked writing to: with TLS, MySQL 8.4 and 9.7 can then
     write the session's data into other, newly opened connections. Close the session's socket
     first, so that such a write fails, and give MySQL a moment to notice.
+
+    KILL only marks the session, whose statement goes on until it next checks (a scan in the
+    tests ran up to 10 ms longer). So this returns once the session is gone, and the call's
+    slot is held until then. Every account sees its own sessions in performance_schema.processlist, which is
+    empty, and the wait skipped, when the Performance Schema is off.
     """
     # Each step has its own timeout; this bounds them together, even against a server that
     # answers one byte at a time.
     opened: list[Connection] = []
     deadline = threading.Timer(KILL_SECONDS, lambda: [c.abort() for c in opened])
     deadline.start()
+    killed = False
     try:
         killer = connect(config, gate, timeout=KILL_TIMEOUT, on_open=opened.append)
         try:
@@ -271,21 +277,31 @@ def kill(config: Config, gate: ConnectGate, thread_id: int, server_uuid: str) ->
             if reached != server_uuid:
                 return "a new connection reached another MySQL server"
             killer.cmd_query(f"KILL {thread_id}")
+            killed = True
+            sql = f"SELECT 1 FROM performance_schema.processlist WHERE id = {thread_id:d}"  # noqa: S608
+            while killer.rows(sql):
+                time.sleep(0.01)
         finally:
             with contextlib.suppress(MySQLError, OSError):
                 killer.close()
     except ConnectRefusedError:
         return "no connection is opened for a while after a failed one"
-    except MySQLError as exc:
-        if exc.errno == errorcode.ER_NO_SUCH_THREAD:  # Already gone.
-            return None
-        # Errors MySQL sends name the problem; the connector's own are about not reaching it.
-        return describe(exc) if exc.sqlstate else "MySQL did not respond"
-    except OSError:
-        return "MySQL did not respond"
+    except (MySQLError, OSError) as exc:
+        return _kill_failure(exc, killed=killed)
     finally:
         deadline.cancel()
     return None
+
+
+def _kill_failure(exc: MySQLError | OSError, *, killed: bool) -> str | None:
+    """Why the statement may still run, from the error that ended a kill, or None if it won't."""
+    if isinstance(exc, MySQLError) and exc.errno == errorcode.ER_NO_SUCH_THREAD:  # Already gone.
+        return None
+    # Errors MySQL sends name the problem; the connector's own are about not reaching it.
+    from_mysql = isinstance(exc, MySQLError) and bool(exc.sqlstate)
+    if killed:  # Only watching the session end failed.
+        return None if from_mysql else "MySQL was still ending it"
+    return describe(exc) if from_mysql else "MySQL did not respond"
 
 
 def describe(exc: Exception) -> str:
