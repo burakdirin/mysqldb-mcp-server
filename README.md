@@ -23,16 +23,17 @@ carry over to the next call. Use `schema.table` names; `MYSQL_DATABASE` only set
 
 A call gets `MYSQL_QUERY_TIMEOUT` seconds, including any wait for a free slot (16 calls run at
 once; a call that finds none in time gets a "busy" error). At the deadline the server closes the
-statement's connection, waits half a second for MySQL to notice, and then kills the session with
-`KILL` from a second connection, after checking that this connection reached the same server
+statement's connection, waits half a second for MySQL to notice, and then kills the session, if
+it still exists, with `KILL` from a second connection, after checking that this connection reached the same server
 (`@@server_uuid`), as it may not behind a proxy. Stopping adds at most 5 seconds to the call;
 if MySQL does not answer in that time, the error says the statement may still be running.
 Killing only after closing matters: MySQL 8.4 and 9.7 can corrupt other clients' TLS
 connections when a session is killed while MySQL is blocked writing to it.
 
 `mysql_query` streams rows and stops at `MYSQL_MAX_ROWS` rows or 24 KB of UTF-8 JSON (column
-names included), whichever comes first; `truncated` is then `true`, and the server closes the
-connection, which ends the statement the next time MySQL sends a row. A response carries the
+names included), whichever comes first; `truncated` is then `true`. The statement is then
+stopped the same way as at the deadline, in the background so the result is not delayed: a
+statement that goes on computing after its first rows does not keep running. A response carries the
 rows twice, as structured content and as the same JSON in text, which keeps it well within
 the roughly 25,000 tokens that clients such as Claude Code accept from a tool.
 

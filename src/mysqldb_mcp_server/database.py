@@ -221,13 +221,19 @@ class _Session:
         finally:
             with self._lock:
                 self._connection = None
+                identity = None if self._stopped else self._identity
             if finished:
                 try:
                     connection.close()
                 except (MySQLError, OSError):
                     connection.discard()
             else:
+                # Cut short, as when the result is full: MySQL may still be sending, or may go on
+                # computing without sending anything, so the session is ended like at a
+                # deadline. The kill waits for its grace in the background; the result need not.
                 connection.discard()
+                if identity is not None:
+                    threading.Thread(target=self._kill, args=(identity,), daemon=True).start()
 
     def _prepare(self, connection: Connection) -> None:
         identity = connection.identity()
@@ -254,8 +260,8 @@ class _Session:
     def stop(self) -> bool:
         """Stop the statement after the caller gave up; return whether it is known to be stopped.
 
-        The socket is shut down first, so that MySQL is not left blocked writing to it when
-        the session is killed (see connection.kill), and the worker thread closes it.
+        The socket is shut down here and closed by the worker thread, then the session is
+        killed. The worker ends its session itself when it finishes first.
         """
         with self._lock:
             self._stopped = True
@@ -265,6 +271,15 @@ class _Session:
         connection.abort()
         if identity is None:  # The statement was not sent yet, and now it cannot be.
             return True
+        return self._kill(identity)
+
+    def _kill(self, identity: tuple[int, str]) -> bool:
+        """Kill the session once our side of its connection is closed.
+
+        Killing a session MySQL is blocked writing to can corrupt other connections (see
+        connection.kill). With our side closed, such a write fails; the grace gives MySQL time
+        to notice, after which the session is either gone or busy without writing.
+        """
         time.sleep(_STOP_GRACE)
         return kill(self._config, *identity)
 

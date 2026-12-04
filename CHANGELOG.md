@@ -34,8 +34,8 @@ A rewrite. Nothing is backward compatible with 0.1.x.
 
 ### Added
 - Every call, including waiting for one of 16 slots, gets `MYSQL_QUERY_TIMEOUT` seconds; a
-  statement still running then is stopped by closing its connection and killing its session,
-  only on the same server, which adds at most 5 seconds. Memory is bounded: `mysql_query` reads
+  statement still running then, or one whose result was cut short, is stopped by closing its
+  connection and killing its session, only on the same server, which adds at most 5 seconds. Memory is bounded: `mysql_query` reads
   at most 256 KB from MySQL per call, `mysql_execute` at most 1 MB per row.
 - A multi-stage Docker image that runs as a non-root user.
 

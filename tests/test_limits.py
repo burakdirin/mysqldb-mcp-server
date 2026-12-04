@@ -61,6 +61,27 @@ async def test_result_is_truncated_at_the_row_cap_and_the_rest_is_not_read(
     assert running_statements(users[user].user) == 0
 
 
+@pytest.mark.parametrize("user", USERS)
+async def test_statement_that_goes_on_computing_after_a_full_result_is_stopped(
+    users: dict[str, Config], user: str
+) -> None:
+    # The first branch sends more than the result can hold (80 KB, enough for MySQL to flush
+    # its network buffer); the second then scans without sending anything, with no
+    # server-side time limit.
+    sql = (
+        "SELECT /*+ SET_VAR(max_execution_time = 0) */ REPEAT('x', 4000) AS x FROM big"
+        " WHERE id <= 20 UNION ALL SELECT MAX(a.id + b.id) FROM big a, big b"
+    )
+    async with connect(users[user], max_rows=5) as client:
+        start = time.perf_counter()
+        result = data(await query(client, sql))
+        elapsed = time.perf_counter() - start
+
+    assert (result["row_count"], result["truncated"]) == (5, True)
+    assert elapsed < 1
+    assert running_statements(users[user].user) == 0
+
+
 async def test_result_is_truncated_at_the_size_cap_with_bounded_memory(
     users: dict[str, Config],
 ) -> None:
