@@ -669,5 +669,7 @@ async def test_cancelled_calls_count_toward_the_concurrency_limit(
         most_open = proxy.most_open
         all_closed = await anyio.to_thread.run_sync(proxy.wait_closed, 10)
 
-    assert 0 < most_open <= CONCURRENT_CALLS
+    # The proxy notices a closed connection a moment after the slot is free again; without the
+    # limit, this opens about three times as many.
+    assert 0 < most_open <= CONCURRENT_CALLS + 2
     assert all_closed
