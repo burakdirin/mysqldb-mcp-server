@@ -35,12 +35,13 @@ A rewrite. Nothing is backward compatible with 0.1.x.
 ### Added
 - Every call, including waiting for one of 16 slots, gets `MYSQL_QUERY_TIMEOUT` seconds; a
   statement still running then, or one whose result was cut short, is stopped by closing its
-  connection and killing its session, only on the same server, which adds at most 5 seconds.
-  At most 16 statements run at once, including those being stopped, and the server finishes
-  stopping them before it exits. After a failed connection it opens none for 10 seconds, so a
-  stalled MySQL does not block this host through `max_connect_errors`. Memory is bounded: `mysql_query` reads
-  at most 256 KB of column definitions and 96 KB of rows from MySQL per call, `mysql_execute`
-  at most 1 MB per row.
+  connection and killing its session, only on the same server, which adds at most about 7
+  seconds. At most 16 calls run at once, counting those cancelled or still being stopped, and
+  the server finishes stopping statements before it exits, on stdin closing, SIGTERM or
+  SIGINT. After a failed connection it opens none for 10 seconds, so a stalled MySQL does not
+  block this host through `max_connect_errors`. Memory is bounded: `mysql_query` reads at most
+  256 KB of column definitions and 96 KB of rows from MySQL per call, `mysql_execute` at most
+  1 MB per row.
 - A multi-stage Docker image that runs as a non-root user.
 
 ### Fixed
@@ -51,7 +52,7 @@ A rewrite. Nothing is backward compatible with 0.1.x.
 - Session state (the selected database, variables, locks) no longer leaks between calls.
 - `DECIMAL`, `TIME`, binary, `BIT`, `SET` and big unsigned values no longer break or lose
   precision in serialization, and `DATETIME` keeps its fractional seconds.
-- Error messages are one line without stack traces.
+- Errors from MySQL and the server's own errors are one line without stack traces.
 
 ### Removed
 - Smithery configuration (`smithery.yaml`), `requirements.txt`, `.env.example` and the

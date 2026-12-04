@@ -26,7 +26,7 @@ statements run at once, counting those still being stopped; a call that finds no
 time gets a "busy" error. At the deadline the server closes the statement's connection, waits
 half a second for MySQL to notice, and then kills the session, if it still exists, with `KILL`
 from a second connection, after checking that this connection reached the same server
-(`@@server_uuid`), as it may not behind a proxy. Stopping adds at most 5 seconds to the call;
+(`@@server_uuid`), as it may not behind a proxy. Stopping adds at most about 7 seconds;
 if MySQL does not answer in that time, the error says the statement may still be running.
 Killing only after closing matters: MySQL 8.4 and 9.7 can corrupt other clients' TLS
 connections when a session is killed while MySQL is blocked writing to it.
@@ -35,7 +35,9 @@ connections when a session is killed while MySQL is blocked writing to it.
 names included), whichever comes first; `truncated` is then `true`. The result is returned at
 once, and the statement is stopped the same way as at the deadline, in the background but
 still holding its slot, so a statement that goes on computing after its first rows does not
-keep running. When the server shuts down, it first finishes stopping such statements. A
+keep running. A call the client cancels keeps its slot until its session is over too. When the server shuts
+down, whether stdin closes or it gets SIGTERM or SIGINT, it first finishes stopping such
+statements. A
 response carries the rows twice, as structured content and as the same JSON in text, which
 keeps it well within the roughly 25,000 tokens that clients such as Claude Code accept from a
 tool.
@@ -125,7 +127,11 @@ Invalid values stop the server at startup with a message saying which one.
 | `MYSQL_QUERY_TIMEOUT` | `30` | Seconds a call may take before its statement is stopped. |
 | `MYSQL_MAX_ROWS` | `1000` | Most rows `mysql_query` returns. |
 
-`REQUIRED` refuses a server without TLS before sending any credentials. The certificates MySQL
+With `DISABLED`, accounts using `caching_sha2_password`, MySQL's default, can only log in
+after a TLS login has cached their password on the server (it forgets after a restart or
+`FLUSH PRIVILEGES`), because Connector/Python does not do the RSA key exchange such a login
+needs; the error then says so. `REQUIRED` refuses a server without TLS before sending any
+credentials. The certificates MySQL
 generates for itself at first start do not pass verification on Python 3.13 and later,
 including the Docker image ("Missing Authority Key Identifier"); give the server a certificate
 from a proper CA to use `VERIFY_CA` or `VERIFY_IDENTITY`.
