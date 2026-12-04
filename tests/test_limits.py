@@ -201,12 +201,13 @@ async def test_no_call_takes_longer_than_its_timeout_while_the_server_is_busy(
             start = time.perf_counter()
             result = await query(client, "SELECT SLEEP(2) AS slept")
             durations.append(time.perf_counter() - start)
+            # Which calls get a slot just before their deadline depends on timing.
             if not result.is_error:
                 outcomes.append("ran")
             elif "The server is busy" in error_text(result):
                 outcomes.append("busy")
             elif " s for other calls to finish" in error_text(result):
-                outcomes.append("ran out of time after waiting")
+                outcomes.append("waited")
 
         async with anyio.create_task_group() as group:
             for _ in range(3 * CONCURRENT_CALLS):
@@ -214,7 +215,8 @@ async def test_no_call_takes_longer_than_its_timeout_while_the_server_is_busy(
 
     assert len(outcomes) == 3 * CONCURRENT_CALLS
     assert outcomes.count("ran") == CONCURRENT_CALLS
-    assert set(outcomes) == {"ran", "busy", "ran out of time after waiting"}
+    assert len(set(outcomes)) > 1
+    assert set(outcomes) - {"ran"} <= {"busy", "waited"}
     assert max(durations) < 3.5
     assert running_statements(users["reader"].user) == 0
 

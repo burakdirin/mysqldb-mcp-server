@@ -163,7 +163,10 @@ async def _stop(session: "_Session") -> bool:
 def _timeout_message(timeout: int, waited: float, stopped: bool, read_only: bool) -> str:
     message = f"The statement ran longer than the {timeout}-second limit"
     if waited >= 1:
-        message += f" after waiting {waited:.0f} s for other calls to finish"
+        message += (
+            f" after waiting {waited:.0f} s for other calls to finish; the server was busy, so "
+            "retrying may help"
+        )
     if not stopped:
         return (
             f"{message}. MySQL did not respond to the request to stop it, so it may still be "
