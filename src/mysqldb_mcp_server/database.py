@@ -18,7 +18,7 @@ from .session import STOP_SECONDS, Session
 # Most seconds shutting down waits for sessions to end.
 SHUTDOWN_SECONDS = STOP_SECONDS + 2
 # A call that gets a slot with less time left than this gives up as busy.
-_MIN_SECONDS_LEFT = 0.5
+_MIN_SECONDS_LEFT = 0.2
 _SHUTTING_DOWN = "The server is shutting down."
 # Longest statement either tool accepts, in characters.
 MAX_SQL_LENGTH = 1_000_000
