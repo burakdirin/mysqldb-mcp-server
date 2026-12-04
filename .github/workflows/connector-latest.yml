@@ -38,6 +38,8 @@ jobs:
           version: "0.13.12"
           python-version: "3.14"
       - run: uv sync --locked
+      - name: Give MySQL a test certificate and enable partial revokes
+        run: .github/scripts/prepare-mysql.sh "${{ job.services.mysql.id }}"
       - name: Install the newest Connector/Python, ignoring the project's bound
         run: |
           uv pip install --upgrade mysql-connector-python
