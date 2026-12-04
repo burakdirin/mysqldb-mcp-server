@@ -15,6 +15,10 @@ from .connection import ConnectGate, ConnectRefusedError, describe, first_line
 from .results import ExecuteResult, QueryResult, Reader, T, drain, read_rows
 from .session import STOP_SECONDS, Session
 
+# Most seconds shutting down waits for sessions to end.
+SHUTDOWN_SECONDS = STOP_SECONDS + 2
+# A call that gets a slot with less than this share of its time left gives up as busy.
+_MIN_TIME_LEFT = 0.25
 # Longest statement either tool accepts, in characters.
 MAX_SQL_LENGTH = 1_000_000
 # Calls that run at once, from the start of their session until it is over, including any
@@ -38,8 +42,8 @@ class Database:
 
     Each call's session runs in a runner task in `tasks`, which holds the call's slot until
     the session is over: run() has returned and any statement still running was stopped. So a
-    call given up on, or returned early, still counts toward CONCURRENT_CALLS, and the server
-    waits for runners when it shuts down.
+    call given up on, or returned early, still counts toward CONCURRENT_CALLS. shut_down()
+    ends the sessions, waiting at most SHUTDOWN_SECONDS.
     """
 
     def __init__(self, config: Config, tasks: TaskGroup) -> None:
@@ -47,13 +51,33 @@ class Database:
         self._tasks = tasks
         self._slots = anyio.CapacityLimiter(CONCURRENT_CALLS)
         self._gate = ConnectGate()
-        self._sessions = 0  # Sessions not over yet.
+        self._sessions: set[Session] = set()  # Sessions not over yet.
+        self._calls = 0  # Calls not answered yet.
+        self._started = 0  # Calls ever started.
         self._idle = anyio.Event()
         self._idle.set()
+        self._closing = False
 
-    async def wait_idle(self) -> None:
-        """Wait until no session is left: each is bounded, by its timeouts and STOP_SECONDS."""
-        await self._idle.wait()
+    async def shut_down(self) -> None:
+        """Refuse new calls, cut the current ones short and wait for their sessions to end.
+
+        Statements are stopped as at a deadline, which takes at most STOP_SECONDS. A connection
+        whose handshake MySQL does not finish is not waited for beyond SHUTDOWN_SECONDS.
+        """
+        self._closing = True
+        for session in self._sessions:
+            session.abandon()
+        with anyio.move_on_after(SHUTDOWN_SECONDS):
+            await self._idle.wait()
+
+    async def wait_quiet(self, seconds: float) -> None:
+        """Wait until no call has run for `seconds`, as when the last requests are answered."""
+        while True:
+            await self._idle.wait()
+            started = self._started
+            await anyio.sleep(seconds)
+            if self._idle.is_set() and started == self._started:
+                return
 
     async def query(self, sql: str) -> QueryResult:
         """Run one reading statement in a read-only transaction; return at most max_rows rows."""
@@ -70,6 +94,19 @@ class Database:
             raise ToolError("The sql argument is empty; send one SQL statement.")
         if len(sql) > MAX_SQL_LENGTH:
             raise ToolError(f"The statement is longer than {MAX_SQL_LENGTH:,} characters.")
+        if self._closing:
+            raise ToolError("The server is shutting down.")
+        if self._idle.is_set():
+            self._idle = anyio.Event()
+        self._calls += 1
+        self._started += 1
+        try:
+            return await self._call(sql, reader, read_only=read_only)
+        finally:
+            self._calls -= 1
+            self._check_idle()
+
+    async def _call(self, sql: str, reader: Reader[T], *, read_only: bool) -> T:
         cfg = self._config
         session = Session(cfg, self._gate, read_only=read_only)
         outcome: _Outcome[T] = _Outcome()
@@ -78,16 +115,21 @@ class Database:
         try:
             with anyio.fail_after(cfg.query_timeout):
                 await self._slots.acquire_on_behalf_of(session)
-                if not self._sessions:
-                    self._idle = anyio.Event()
-                self._sessions += 1
                 waited = anyio.current_time() - start
+                if self._closing or cfg.query_timeout - waited < _MIN_TIME_LEFT * cfg.query_timeout:
+                    # Too little time left to be worth starting.
+                    self._slots.release_on_behalf_of(session)
+                    waited = None
+                    raise TimeoutError
+                self._sessions.add(session)
                 self._tasks.start_soon(
                     self._runner, session, partial(session.run, sql, reader), outcome
                 )
                 await outcome.returned.wait()
         except TimeoutError:
             if waited is None:
+                if self._closing:
+                    raise ToolError("The server is shutting down.") from None
                 raise _busy_error(cfg.query_timeout) from None
             session.abandon()
             raise ToolError((await self._timed_out(session, outcome, waited)).message()) from None
@@ -95,6 +137,8 @@ class Database:
             session.abandon()
             raise
         if outcome.error is not None:
+            if self._closing:  # Cut short by shut_down(), whatever the error says.
+                raise ToolError("The server is shutting down.") from outcome.error
             raise _error(cfg, outcome.error, connected=session.connected) from outcome.error
         return cast("T", outcome.result)
 
@@ -120,23 +164,29 @@ class Database:
         )
 
     async def _runner(self, session: Session, run: Any, outcome: _Outcome[Any]) -> None:
-        """Run the session to its end and free its slot. Shielded: the session is bounded by
-        its socket timeouts, and abandon() makes it return early."""
-        with anyio.CancelScope(shield=True):
+        """Run the session to its end and free its slot.
+
+        Only shutting down cancels a runner, after shut_down() waited for it, leaving its
+        threads behind; the process exits right after.
+        """
+        try:
             try:
-                try:
-                    outcome.result = await anyio.to_thread.run_sync(run)
-                except Exception as exc:  # noqa: BLE001 - handed to the caller
-                    outcome.error = exc
-                outcome.returned.set()
-                outcome.stop_failure = await anyio.to_thread.run_sync(session.stop)
-            finally:
-                outcome.returned.set()
-                outcome.finished.set()
-                self._slots.release_on_behalf_of(session)
-                self._sessions -= 1
-                if not self._sessions:
-                    self._idle.set()
+                outcome.result = await anyio.to_thread.run_sync(run, abandon_on_cancel=True)
+            except Exception as exc:  # noqa: BLE001 - handed to the caller
+                outcome.error = exc
+            outcome.returned.set()
+            stop = session.stop
+            outcome.stop_failure = await anyio.to_thread.run_sync(stop, abandon_on_cancel=True)
+        finally:
+            outcome.returned.set()
+            outcome.finished.set()
+            self._slots.release_on_behalf_of(session)
+            self._sessions.discard(session)
+            self._check_idle()
+
+    def _check_idle(self) -> None:
+        if not self._calls and not self._sessions:
+            self._idle.set()
 
 
 @dataclass(frozen=True)

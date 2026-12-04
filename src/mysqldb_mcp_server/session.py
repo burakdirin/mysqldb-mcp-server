@@ -27,7 +27,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mysql.connector.errors import Error as MySQLError
 
 from .config import Config
-from .connection import KILL_TIMEOUT, ConnectGate, Connection, connect, kill
+from .connection import KILL_SECONDS, ConnectGate, Connection, connect, kill
 from .privileges import extra_privileges, name_privileges
 from .results import Reader, T
 from .statements import read_only_violation
@@ -35,7 +35,7 @@ from .statements import read_only_violation
 # Seconds MySQL is given to notice that the client of a session is gone before it is killed.
 STOP_GRACE = 0.5
 # Most seconds stop() takes: the grace, then connecting, checking the server and killing.
-STOP_SECONDS = STOP_GRACE + 3 * KILL_TIMEOUT
+STOP_SECONDS = STOP_GRACE + KILL_SECONDS
 
 
 class AbandonedError(Exception):

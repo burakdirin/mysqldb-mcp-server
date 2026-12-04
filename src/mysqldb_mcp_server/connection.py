@@ -20,8 +20,9 @@ from mysql.connector.network import MySQLSocket, MySQLTCPSocket, NetworkBrokerPl
 
 from .config import Config
 
-# Seconds the separate connection that kills a session may take for each step.
+# Seconds the separate connection that kills a session may take for each step, and in all.
 KILL_TIMEOUT = 2
+KILL_SECONDS = 3
 # Seconds no new connection is opened after one could not be made.
 CONNECT_COOLDOWN = 10
 _PACKET_HEADER_LENGTH = 4
@@ -258,8 +259,13 @@ def kill(config: Config, gate: ConnectGate, thread_id: int, server_uuid: str) ->
     write the session's data into other, newly opened connections. Close the session's socket
     first, so that such a write fails, and give MySQL a moment to notice.
     """
+    # Each step has its own timeout; this bounds them together, even against a server that
+    # answers one byte at a time.
+    opened: list[Connection] = []
+    deadline = threading.Timer(KILL_SECONDS, lambda: [c.abort() for c in opened])
+    deadline.start()
     try:
-        killer = connect(config, gate, timeout=KILL_TIMEOUT)
+        killer = connect(config, gate, timeout=KILL_TIMEOUT, on_open=opened.append)
         try:
             _, reached = killer.identity()
             if reached != server_uuid:
@@ -277,6 +283,8 @@ def kill(config: Config, gate: ConnectGate, thread_id: int, server_uuid: str) ->
         return describe(exc) if exc.sqlstate else "MySQL did not respond"
     except OSError:
         return "MySQL did not respond"
+    finally:
+        deadline.cancel()
     return None
 
 

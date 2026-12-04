@@ -94,11 +94,16 @@ def build_server(
 ) -> MCPServer[Database]:
     @asynccontextmanager
     async def lifespan(_: MCPServer[Database]) -> AsyncGenerator[Database, None]:
-        # On shutdown, waits for statements still being stopped (each at most STOP_SECONDS).
         async with anyio.create_task_group() as tasks:
             database = Database(config, tasks)
             on_start(database)
-            yield database
+            try:
+                yield database
+            finally:
+                # Stops statements still running, waiting at most SHUTDOWN_SECONDS.
+                with anyio.CancelScope(shield=True):
+                    await database.shut_down()
+                tasks.cancel_scope.cancel()
 
     mcp = MCPServer(
         "mysql",
@@ -159,30 +164,55 @@ def main() -> None:
     except (ConfigError, AccountError) as exc:
         sys.exit(f"mysqldb-mcp-server: {exc}")
     anyio.run(_serve, config)
+    # Worker threads left waiting on a server that stopped answering must not hold the exit.
+    sys.stderr.flush()
+    os._exit(0)
 
 
 async def _serve(config: Config) -> None:
-    """Serve over stdio until stdin closes, or until SIGTERM or SIGINT.
+    """Serve over stdio until stdin closes, or until SIGTERM, SIGINT or SIGHUP.
 
-    When stdin closes, the server's lifespan finishes stopping statements still running before
-    the process exits. A signal cancels the calls in progress and waits for the same, but then
-    exits at once: the SDK reads stdin in a thread that cancellation cannot interrupt, so the
-    process would otherwise wait for stdin to close.
+    Either way, statements still running are stopped first, waiting at most SHUTDOWN_SECONDS.
+    A second signal exits at once, which may leave a statement running.
     """
     databases: list[Database] = []
     async with anyio.create_task_group() as group:
+        listening = anyio.CancelScope(shield=True)
         if sys.platform != "win32":  # anyio has no signal receivers on Windows.
-            group.start_soon(_exit_on_signal, group.cancel_scope, databases)
+            group.start_soon(_handle_signals, listening, databases)
         await build_server(config, databases.append).run_stdio_async()
-        group.cancel_scope.cancel()
+        listening.cancel()
 
 
-async def _exit_on_signal(scope: anyio.CancelScope, databases: list[Database]) -> None:
-    with anyio.open_signal_receiver(signal.SIGTERM, signal.SIGINT) as signals:
-        async for _ in signals:
-            break
-    scope.cancel()
-    with anyio.CancelScope(shield=True):
+async def _handle_signals(listening: anyio.CancelScope, databases: list[Database]) -> None:
+    """On a first signal, shut down as when stdin closes; on a second, exit at once.
+
+    The calls are ended through the databases rather than by cancelling the MCP server: its
+    stdio transport reads stdin in a thread that cancellation cannot interrupt, and cancelling
+    it could also cut short the writing of responses that are already complete.
+    """
+    shutting_down = False
+    signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    with listening, anyio.open_signal_receiver(*signals) as received:
+        async with anyio.create_task_group() as group:
+            async for _ in received:
+                if shutting_down:
+                    os._exit(1)  # A second signal: do not wait any longer.
+                shutting_down = True
+                group.start_soon(_shut_down_and_exit, databases)
+
+
+async def _shut_down_and_exit(databases: list[Database]) -> None:
+    for database in databases:
+        await database.shut_down()
+    # Requests already sent are answered, refused as the server is shutting down, and the MCP
+    # server's own task writes the responses; give that a moment, within a bound.
+    with anyio.move_on_after(_ANSWER_SECONDS):
         for database in databases:
-            await database.wait_idle()
+            await database.wait_quiet(_QUIET_SECONDS)
+    await anyio.sleep(_QUIET_SECONDS)
     os._exit(0)
+
+
+_ANSWER_SECONDS = 1
+_QUIET_SECONDS = 0.2
